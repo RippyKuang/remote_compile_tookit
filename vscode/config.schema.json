@@ -1,0 +1,111 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Remote Compile Toolkit 项目配置",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["host", "remote_dir", "build", "run", "artifacts", "exclude", "compress"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "host": {
+      "type": "string",
+      "pattern": "^(?:[\\w.][\\w.-]*@)?\\w[\\w.-]*$",
+      "description": "SSH 地址，如 dev@build.example.com 或 ~/.ssh/config 中的别名。端口请另填。"
+    },
+    "port": {
+      "type": ["integer", "null"], "minimum": 1, "maximum": 65535, "default": null,
+      "description": "SSH 端口。null 表示沿用 SSH 配置。"
+    },
+    "debug": {
+      "type": "object", "additionalProperties": false,
+      "description": "VS Code 远程调试选项。只需填写与默认推断不同的项目。",
+      "properties": {
+        "cpp": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "program": { "type": "string", "minLength": 1, "description": "远程项目内的可执行文件，例如 build/demo。默认从简单的 run 命令推断。" },
+            "build": { "description": "仅用于调试的编译步骤，请保留调试符号。", "allOf": [{ "$ref": "#/definitions/workflow" }] },
+            "args": { "$ref": "#/definitions/args" },
+            "cwd": { "type": "string", "default": ".", "description": "相对于远端项目的工作目录。" },
+            "gdb": { "type": "string", "default": "gdb", "description": "远端 GDB 命令名或绝对路径。" },
+            "stopAtEntry": { "type": "boolean", "default": false }
+          }
+        },
+        "python": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "program": { "type": "string", "minLength": 1, "description": "远程项目内的入口脚本。省略时调试当前 Python 文件。" },
+            "interpreter": { "type": "string", "default": "python3", "description": "远端安装了 debugpy 的 Python，例如 .venv/bin/python。" },
+            "args": { "$ref": "#/definitions/args" },
+            "cwd": { "type": "string", "default": ".", "description": "相对于远端项目的工作目录。" },
+            "stopAtEntry": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "remote_dir": {
+      "type": "string", "minLength": 1,
+      "pattern": "^(?!~(?!/))(?!.*(?:^|/)\\.\\.(?:/|$))(?!(?:~?/)?(?:\\.?/)*\\.?$)[^\\r\\n\\u0000]+$",
+      "description": "远程项目专用目录，例如 ~/rct/demo。首次上传时自动创建。"
+    },
+    "build": {
+      "description": "编译工作流。可以写成单条命令或多个步骤。",
+      "allOf": [{ "$ref": "#/definitions/workflow" }]
+    },
+    "run": {
+      "description": "运行工作流。按实际生成的可执行文件路径填写，例如 ./build/demo。",
+      "allOf": [{ "$ref": "#/definitions/workflow" }]
+    },
+    "test": {
+      "description": "远程测试工作流，默认使用已有构建目录执行 CTest。",
+      "default": "ctest --test-dir build --output-on-failure --no-tests=error",
+      "allOf": [{ "$ref": "#/definitions/workflow" }]
+    },
+    "task": {
+      "type": "object", "default": {},
+      "description": "命名任务。执行 rct task 名称，或用 @task:名称 内联到其他工作流。",
+      "propertyNames": { "pattern": "^[\\p{L}\\p{N}_][\\p{L}\\p{N}_.-]*$" },
+      "additionalProperties": { "$ref": "#/definitions/workflow" },
+      "defaultSnippets": [
+        { "label": "训练任务", "body": { "train": ["@push", "python3 -u train.py"] } },
+        { "label": "编译并测试", "body": { "check": ["@push", "@build", "@test"] } }
+      ]
+    },
+    "dev": {
+      "description": "执行一次开发工作流。可在 @build 后插入 @test 或 @pull。",
+      "default": ["@push", "@build", "@run"],
+      "allOf": [{ "$ref": "#/definitions/workflow" }]
+    },
+    "watch": {
+      "description": "每次保存触发的步骤。需要运行测试时可追加 @test。",
+      "default": ["@push", "@build"],
+      "allOf": [{ "$ref": "#/definitions/workflow" }]
+    },
+    "log_builds": { "type": "boolean", "default": true, "description": "在本地 .rct/logs/ 保留最近 30 条编译记录。" },
+    "artifacts": {
+      "type": "array", "minItems": 1,
+      "description": "默认下载项，相对于远程项目目录。保留层级写入本地 .rct/out/。",
+      "items": { "type": "string", "pattern": "^(?![~/])(?!\\s*$)(?!\\.(?:/\\.?)*$)(?!.*(?:^|/)\\.\\.(?:/|$))[^\\u0000]+$" }
+    },
+    "exclude": {
+      "type": "array",
+      "description": "上传时跳过的 rsync 规则。/build/ 排除根目录下的构建目录。",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "compress": { "type": "boolean", "default": true, "description": "压缩上传和下载的数据。" }
+  },
+  "definitions": {
+    "args": { "type": "array", "items": { "type": "string" }, "description": "程序参数，每个参数单独一项。" },
+    "step": {
+      "type": "string", "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000]+$",
+      "description": "远端 Shell 命令或独立的 @ 引用。同阶段的命令共享工作目录和环境变量。",
+      "examples": ["@push", "@build", "@run", "@test", "@pull", "@dev", "@watch"],
+      "defaultSnippets": [{ "label": "引用命名任务", "body": "@task:${1:name}" }]
+    },
+    "workflow": {
+      "oneOf": [
+        { "$ref": "#/definitions/step" },
+        { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/step" } }
+      ]
+    }
+  }
+}
