@@ -1,9 +1,9 @@
 {
   "name": "remote-compile-toolkit",
   "displayName": "Remote Compile Toolkit",
-  "description": "本地编辑，远程调试 C/C++ 和 Python。通过 SSH 同步、编译、测试，在侧边栏跟踪构建和定位错误。",
+  "description": "在侧边栏配置远程工作流，通过 SSH 同步、编译、测试和调试 C/C++ 与 Python，跟踪后台任务和编译日志。",
   "publisher": "rct",
-  "version": "0.5.1",
+  "version": "0.7.5",
   "private": true,
   "license": "UNLICENSED",
   "engines": { "vscode": "^1.85.0" },
@@ -24,10 +24,19 @@
     "rct",
     "vscode/extension.js",
     "vscode/core.js",
+    "vscode/workflow.js",
+    "vscode/sidebar.js",
+    "vscode/quickInput.js",
+    "vscode/configTree.js",
+    "vscode/configure.js",
+    "vscode/editWorkflow.js",
+    "vscode/jobs.js",
     "vscode/explorer.js",
     "vscode/runner.js",
     "vscode/debug.js",
     "vscode/bridge.py",
+    "vscode/testing.js",
+    "vscode/testing.py",
     "vscode/askpass.py",
     "vscode/config.schema.json",
     "vscode/media/icon.png",
@@ -50,6 +59,9 @@
         "configurationAttributes": {
           "launch": {
             "properties": {
+              "target": { "type": "string", "description": "固定使用 .rct/config.json 的 debug.targets 中的某一项。" },
+              "program": { "type": "string", "description": "覆盖项目内的调试入口，相对于远程项目根目录。" },
+              "args": { "type": "array", "items": { "type": "string" }, "description": "覆盖调试目标参数。" },
               "language": { "type": "string", "enum": ["auto", "cpp", "python"], "default": "auto", "description": "根据当前文件选择语言，或固定为 C/C++ 或 Python。" }
             }
           }
@@ -66,7 +78,7 @@
     },
     "views": {
       "rct": [
-        { "id": "rct.projects", "name": "远程编译", "icon": "vscode/media/remote.svg" }
+        { "id": "rct.projects", "name": "Remote Compile Toolkit", "icon": "vscode/media/remote.svg" }
       ]
     },
     "viewsWelcome": [
@@ -78,8 +90,16 @@
     ],
     "commands": [
       { "command": "rct.more", "title": "更多操作…", "category": "Remote Compile Toolkit", "icon": "$(ellipsis)" },
+      { "command": "rct.workflows", "title": "展开工作流", "category": "Remote Compile Toolkit", "icon": "$(list-tree)" },
+      { "command": "rct.runWorkflow", "title": "运行工作流", "category": "Remote Compile Toolkit", "icon": "$(play)" },
+      { "command": "rct.newTask", "title": "新建任务…", "category": "Remote Compile Toolkit", "icon": "$(add)" },
+      { "command": "rct.closeConfig", "title": "折叠工作流和项目配置", "category": "Remote Compile Toolkit", "icon": "$(collapse-all)" },
       { "command": "rct.history", "title": "打开编译历史…", "category": "Remote Compile Toolkit", "icon": "$(history)" },
-      { "command": "rct.debug", "title": "远程调试当前项目", "category": "Remote Compile Toolkit", "icon": "$(debug-alt)" },
+      { "command": "rct.debug", "title": "远程调试…", "category": "Remote Compile Toolkit", "icon": "$(debug-alt)" },
+      { "command": "rct.addDebugProgram", "title": "添加调试程序…", "category": "Remote Compile Toolkit", "icon": "$(add)" },
+      { "command": "rct.startDebugProgram", "title": "启动调试", "category": "Remote Compile Toolkit", "icon": "$(play)" },
+      { "command": "rct.debugDefaults", "title": "调试默认值…", "category": "Remote Compile Toolkit" },
+      { "command": "rct.selectTarget", "title": "设置默认调试目标…", "category": "Remote Compile Toolkit", "icon": "$(target)" },
       { "command": "rct.debugCpp", "title": "远程调试 C/C++", "category": "Remote Compile Toolkit", "icon": "$(debug-alt)" },
       { "command": "rct.debugPython", "title": "远程调试 Python", "category": "Remote Compile Toolkit", "icon": "$(debug-alt)" },
       { "command": "rct.output", "title": "查看输出", "category": "Remote Compile Toolkit", "icon": "$(output)" },
@@ -96,16 +116,22 @@
       { "command": "rct.push", "title": "上传源码", "category": "Remote Compile Toolkit", "icon": "$(cloud-upload)" },
       { "command": "rct.previewPush", "title": "预览上传清单", "category": "Remote Compile Toolkit" },
       { "command": "rct.pull", "title": "下载产物", "category": "Remote Compile Toolkit", "icon": "$(cloud-download)" },
+      { "command": "rct.index", "title": "同步并启用 C/C++ 代码补全", "category": "Remote Compile Toolkit" },
+      { "command": "rct.indexConfigure", "title": "上传并生成 CMake 编译数据库", "category": "Remote Compile Toolkit" },
       { "command": "rct.previewPull", "title": "预览下载清单", "category": "Remote Compile Toolkit" },
       { "command": "rct.build", "title": "远程编译", "category": "Remote Compile Toolkit", "icon": "$(tools)" },
       { "command": "rct.run", "title": "运行程序", "category": "Remote Compile Toolkit", "icon": "$(play)" },
       { "command": "rct.test", "title": "运行测试", "category": "Remote Compile Toolkit", "icon": "$(beaker)" },
+      { "command": "rct.discoverTests", "title": "发现远程测试", "category": "Remote Compile Toolkit", "icon": "$(beaker)" },
       { "command": "rct.dev", "title": "执行开发工作流", "category": "Remote Compile Toolkit", "icon": "$(rocket)" },
       { "command": "rct.devPull", "title": "执行开发工作流并下载产物", "category": "Remote Compile Toolkit" },
       { "command": "rct.watch", "title": "开始监听", "category": "Remote Compile Toolkit", "icon": "$(eye)" },
       { "command": "rct.watchRun", "title": "立即监听并运行（非交互）", "category": "Remote Compile Toolkit" },
       { "command": "rct.stopWatch", "title": "停止监听", "category": "Remote Compile Toolkit", "icon": "$(debug-stop)" },
       { "command": "rct.task", "title": "运行自定义任务", "category": "Remote Compile Toolkit", "icon": "$(run-all)" },
+      { "command": "rct.background", "title": "提交后台任务…", "category": "Remote Compile Toolkit", "icon": "$(add)" },
+      { "command": "rct.refreshJobs", "title": "刷新后台任务与资源", "category": "Remote Compile Toolkit", "icon": "$(refresh)" },
+      { "command": "rct.jobs", "title": "管理后台任务与资源…", "category": "Remote Compile Toolkit", "icon": "$(server-process)" },
       { "command": "rct.runWithArgs", "title": "带参数运行…", "category": "Remote Compile Toolkit", "icon": "$(list-ordered)" },
       { "command": "rct.plan", "title": "预览工作流", "category": "Remote Compile Toolkit", "icon": "$(list-tree)" },
       { "command": "rct.shell", "title": "打开远程终端", "category": "Remote Compile Toolkit", "icon": "$(terminal)" },
@@ -113,7 +139,11 @@
       { "command": "rct.lastLog", "title": "查看最近一次编译输出", "category": "Remote Compile Toolkit" }
     ],
     "menus": {
+      "commandPalette": [
+        { "command": "rct.startDebugProgram", "when": "false" }
+      ],
       "editor/title": [
+        { "command": "rct.workflows", "when": "resourcePath =~ /[\\/]\\.rct[\\/]config\\.json$/", "group": "navigation@4" },
         { "command": "rct.debug", "when": "rct.projectActive && resourceLangId =~ /^(c|cpp|python)$/", "group": "navigation@5" }
       ],
       "view/title": [
@@ -122,13 +152,24 @@
         { "command": "rct.more", "when": "view == rct.projects && workbenchState != empty", "group": "navigation@3" }
       ],
       "view/item/context": [
+        { "command": "rct.background", "when": "view == rct.projects && viewItem == rctJobs", "group": "inline@1" },
+        { "command": "rct.refreshJobs", "when": "view == rct.projects && viewItem =~ /^rct(Jobs|JobsReadOnly)$/", "group": "inline@2" },
+        { "command": "rct.addDebugProgram", "when": "view == rct.projects && viewItem == rctDebugGroup", "group": "inline@1" },
+        { "command": "rct.startDebugProgram", "when": "view == rct.projects && viewItem == rctDebugProgram", "group": "inline@1" },
+        { "command": "rct.debugDefaults", "when": "view == rct.projects && viewItem == rctDebugGroup", "group": "1_debug@1" },
+        { "command": "rct.newTask", "when": "view == rct.projects && viewItem == rctFlows", "group": "inline@1" },
+        { "command": "rct.runWorkflow", "when": "view == rct.projects && viewItem =~ /^rct(Flow|ArgsFlow|Task)$/", "group": "inline@1" },
+        { "command": "rct.stopWatch", "when": "view == rct.projects && viewItem == rctWatchingFlow", "group": "inline@1" },
         { "command": "rct.more", "when": "view == rct.projects && viewItem == rctProject", "group": "inline@1" },
         { "command": "rct.openConfig", "when": "view == rct.projects && viewItem == rctProject", "group": "inline@2" },
         { "command": "rct.input", "when": "view == rct.projects && viewItem == rctInput", "group": "inline@1" },
         { "command": "rct.stop", "when": "view == rct.projects && viewItem =~ /^rct(Input|Running)$/", "group": "inline@2" },
         { "command": "rct.output", "when": "view == rct.projects && viewItem == rctResult", "group": "inline@1" },
         { "command": "rct.plan", "when": "view == rct.projects && viewItem =~ /^rct(Workflow|Runnable)$/", "group": "inline@1" },
-        { "command": "rct.runWithArgs", "when": "view == rct.projects && viewItem == rctRunnable", "group": "inline@2" }
+        { "command": "rct.plan", "when": "view == rct.projects && viewItem =~ /^rct(Flow|ArgsFlow|WatchingFlow|Task)$/", "group": "1_task@1" },
+        { "command": "rct.runWithArgs", "when": "view == rct.projects && viewItem == rctRunnable", "group": "inline@3" },
+        { "command": "rct.runWithArgs", "when": "view == rct.projects && viewItem =~ /^rct(ArgsFlow|Task)$/", "group": "1_task@2" },
+        { "command": "rct.background", "when": "view == rct.projects && viewItem == rctTask", "group": "1_task@3" }
       ]
     },
     "configuration": {
@@ -146,6 +187,12 @@
           "minLength": 1,
           "scope": "machine",
           "description": "运行插件内置 rct 的 Python 3.8+ 解释器路径或命令名。不要附加参数。"
+        },
+        "rct.saveBeforeRun": {
+          "type": "string", "scope": "resource", "default": "always",
+          "enum": ["always", "prompt", "never"],
+          "enumDescriptions": ["自动保存", "每次询问", "使用磁盘上的文件"],
+          "description": "在上传、执行工作流或调试前保存当前项目中已修改的文件。"
         },
         "rct.showStats": {
           "type": "boolean",
@@ -173,7 +220,7 @@
         "properties": {
           "action": {
             "type": "string",
-            "enum": ["init", "connect", "disconnect", "doctor", "push", "pull", "build", "run", "test", "shell", "logs", "task", "dev", "watch"],
+            "enum": ["init", "connect", "disconnect", "doctor", "push", "pull", "index", "build", "run", "test", "shell", "logs", "task", "jobs", "dev", "watch"],
             "description": "rct 子命令"
           },
           "args": { "type": "array", "items": { "type": "string" }, "description": "传给子命令的参数，每个参数作为一项。" }

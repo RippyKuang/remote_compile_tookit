@@ -60,6 +60,12 @@ def run(base):
                test="grep -q RCT output", task={"训练": ["@test", "cp output trained",
                                               "echo TASK_STDOUT", "echo TASK_STDERR >&2"]},
                artifacts=["trained"])
+    cfg["task"]["仿真"] = {
+        "description": "多组参数测试", "inputs": {"scene": {"choices": ["sun", "rain"]}},
+        "steps": [{"name": "模拟", "run": 'echo SIMULATION "$RCT_INPUT_SCENE" "$RCT_MATRIX_SEED"',
+                   "matrix": {"seed": [1, 2]}}, {"when": "failure", "run": "exit 20"}]}
+    cfg["task"]["离线训练"] = ["@push", "echo BACKGROUND_START; sleep 1; echo BACKGROUND_END; echo done > saved",
+                               {"uses": "@pull", "paths": ["saved"]}]
     cfg["debug"] = {}
     if env.get("RCT_TEST_CPPTOOLS"):
         cpp = Path(env["RCT_TEST_CPPTOOLS"]).resolve(strict=True)
@@ -68,6 +74,14 @@ def run(base):
         cfg["debug"]["cpp"] = {"program": "demo", "build": "c++ -g -O0 -DRCT_DEBUG main.cpp -o demo"}
     if env.get("RCT_TEST_DEBUGPY"):
         cfg["debug"]["python"] = {"interpreter": env["RCT_TEST_DEBUGPY"], "args": ["41"]}
+        cfg["debug"]["targets"] = {"训练调试": {"language": "python", "program": "train.py", "args": ["41"]}}
+    if env.get("RCT_TEST_PYTEST"):
+        cfg["testing"] = {"framework": "pytest", "interpreter": env["RCT_TEST_PYTEST"]}
+        (demo / "test_demo.py").write_text(
+            "from pathlib import Path\nimport pytest\n"
+            "def test_ok():\n    print('PYTEST_OK')\n    assert 6 * 7 == 42\n"
+            "def test_bad():\n    Path('failed-case-ran').touch()\n    assert 1 == 2\n"
+            "def test_skip():\n    pytest.skip('demo')\n")
     config.write_text(json.dumps(cfg, ensure_ascii=False))
     (demo / "main.cpp").write_text('#warning RCT_DIAGNOSTIC\n#include <iostream>\n'
                                    'int main() {\n    int value = 41;\n    value += 1;\n'
@@ -80,7 +94,9 @@ def run(base):
     (demo / ".vscode").mkdir()
     (demo / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.16)\nproject(demo LANGUAGES CXX)\n"
-        "add_executable(demo main.cpp)\ntarget_compile_definitions(demo PRIVATE RCT_DEBUG=1)\n")
+        "add_executable(demo main.cpp)\ntarget_compile_definitions(demo PRIVATE RCT_DEBUG=1)\n"
+        "enable_testing()\nadd_test(NAME case.1+ COMMAND demo)\n"
+        "add_test(NAME case111 COMMAND ${CMAKE_COMMAND} -E false)\n")
     (demo / ".vscode/launch.json").write_text(json.dumps({
         "version": "0.2.0", "configurations": [{"type": "rct", "request": "launch",
                                                 "name": "test-f5", "language": "cpp"}]}))
@@ -93,14 +109,17 @@ def run(base):
                     f"--extensionDevelopmentPath={package}",
                     f"--extensionTestsPath={root / 'tests/vscode.integration.js'}",
                     *sys.argv[1:], demo], check=True, env=env, timeout=150)
-    assert (base / "passed").is_file(), "VS Code 未完成扩展测试"
     channels = list((profile / "logs").rglob("*Remote*Compile*Toolkit*.log"))
     contents = "".join(log.read_text(errors="replace") for log in channels)
-    markers = ["TASK_STDOUT", "TASK_STDERR", "RCT_DIAGNOSTIC"]
+    assert (base / "passed").is_file(), "VS Code 未完成扩展测试\n" + contents[-1600:]
+    markers = ["TASK_STDOUT", "TASK_STDERR", "RCT_DIAGNOSTIC", "SIMULATION rain 1", "SIMULATION rain 2",
+               "BACKGROUND_START", "BACKGROUND_END"]
     if "python" in cfg["debug"]:
         markers += ["PY_STDOUT 42", "PY_STDERR"]
     if "cpp" in cfg["debug"]:
         markers += ["CPP_STDOUT", "CPP_STDERR"]
+    if "testing" in cfg:
+        markers += ["PYTEST_OK", "1 failed", "1 skipped"]
     print("OK Python output sample", [line for line in contents.splitlines() if "PY_" in line or "42" == line])
     assert all(m in contents for m in markers), ([m for m in markers if m not in contents], channels, contents[:1800])
     print("OK Remote Compile Toolkit Output", markers)

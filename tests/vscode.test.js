@@ -8,7 +8,8 @@ const os = require('node:os');
 const path = require('node:path');
 const manifest = require('../package.json');
 const schema = require('../vscode/config.schema.json');
-const { actions, commandLine, isPreview, splitArgs, readProject, recentLogs } = require('../vscode/core');
+const { actions, commandLine, isPreview, splitArgs, debugPrograms, readProject, recentLogs } = require('../vscode/core');
+const { inspectPlan, withFlags, inspectDefinition, promptInputs, definitions, renameTask } = require('../vscode/workflow');
 
 async function project(t) {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'rct test '));
@@ -31,6 +32,84 @@ test('插件清单与内置 CLI 的版本、子命令和入口一致', () => {
     assert.deepEqual(new Set(Object.values(actions).map(argv => argv[0])), new Set(supported));
     const help = cli(__dirname, '--help');
     for (const action of supported) assert.match(help, new RegExp('\\b' + action + '\\b'));
+});
+
+test('调试与工作流分组只显示加号，行内只显示运行或停止，其他操作放进右键', () => {
+    const { commands, menus } = manifest.contributes;
+    const icons = new Map(commands.map(command => [command.command, command.icon]));
+    const actionsFor = (context, inline = true) => menus['view/item/context'].filter(item => {
+        const pattern = item.when.match(/viewItem =~ \/(.+)\/$/);
+        return item.group.startsWith('inline') === inline && (pattern ? new RegExp(pattern[1]).test(context)
+            : item.when.endsWith('viewItem == ' + context));
+    }).map(item => item.command);
+    assert.equal(icons.get('rct.newTask'), '$(add)');
+    assert.equal(icons.get('rct.runWorkflow'), '$(play)');
+    assert.deepEqual(actionsFor('rctFlows'), ['rct.newTask']);
+    assert.equal(icons.get('rct.addDebugProgram'), '$(add)');
+    assert.equal(icons.get('rct.startDebugProgram'), '$(play)');
+    assert.deepEqual(actionsFor('rctDebugGroup'), ['rct.addDebugProgram']);
+    assert.deepEqual(actionsFor('rctDebugGroup', false), ['rct.debugDefaults']);
+    assert.deepEqual(actionsFor('rctDebugProgram'), ['rct.startDebugProgram']);
+    assert.deepEqual(actionsFor('rctJobs'), ['rct.background', 'rct.refreshJobs']);
+    assert.deepEqual(actionsFor('rctJobsReadOnly'), ['rct.refreshJobs']);
+    assert.equal(icons.get('rct.background'), '$(add)');
+    assert.equal(icons.get('rct.refreshJobs'), '$(refresh)');
+    for (const context of ['rctTask', 'rctFlow', 'rctArgsFlow']) {
+        assert.deepEqual(actionsFor(context), ['rct.runWorkflow']);
+    }
+    assert.deepEqual(actionsFor('rctWatchingFlow'), ['rct.stopWatch']);
+    assert.deepEqual(actionsFor('rctTask', false), ['rct.plan', 'rct.runWithArgs', 'rct.background']);
+    assert.deepEqual(actionsFor('rctArgsFlow', false), ['rct.plan', 'rct.runWithArgs']);
+    assert.deepEqual(actionsFor('rctFlow', false), ['rct.plan']);
+    for (const context of ['rctTasks', 'rctStep', 'rctDebug']) assert.deepEqual(actionsFor(context), []);
+});
+
+test('调试列表按程序去重，保留不同命名配置和默认目标', () => {
+    const config = { run: "'./build/my app' --verbose", debug: {
+        python: { program: 'train.py' },
+        targets: {
+            训练: { language: 'python', args: ['--train'] },
+            验证: { language: 'python', program: './train.py', args: ['--eval'] }
+        }
+    } };
+    const choices = debugPrograms(config, { source: 'utils/eval.py', scripts: ['train.py', 'main.py'], selected: '验证' });
+    assert.deepEqual(choices.map(item => [item.label, item.target]), [
+        ['train.py', '验证'], ['utils/eval.py', ''], ['train.py', '训练'], ['build/my app', ''], ['main.py', '']
+    ]);
+    assert.equal(choices[1].source, 'utils/eval.py');
+    assert.equal(debugPrograms(config, { source: 'src/main.cpp' })[0].label, 'build/my app');
+    assert.equal(debugPrograms(config, { source: 'src/main.cpp', selected: '训练' })[0].target, '训练');
+    assert.equal(choices[3].language, 'cpp');
+    assert.equal(choices[3].program, undefined, '自动推断的 CMake 入口不能覆盖 Debug 构建目录');
+});
+
+test('调试入口只识别简单的项目内程序，不把复杂 Shell、Python 解释器或父目录当作程序', () => {
+    const programs = run => debugPrograms({ run }).map(item => [item.language, item.label]);
+    assert.deepEqual(programs(['./build/sample 41']), [['cpp', 'build/sample']]);
+    assert.deepEqual(programs('python3 -u src/demo.py'), [['python', 'src/demo.py']]);
+    assert.deepEqual(programs('.venv/bin/python3 train.py'), [['python', 'train.py']]);
+    for (const run of [undefined, './demo | tee log', 'echo hi', './a && ./b', "'./a", '@task:test',
+        ['@push', './demo'], '../other/demo', '/usr/bin/demo', '.venv/bin/python -c "print(1)"']) {
+        assert.deepEqual(programs(run), []);
+    }
+    assert.deepEqual(debugPrograms({ debug: { cpp: { program: 'demo' } } }, { source: 'app.cpp' })
+        .map(option => option.label), ['demo']);
+});
+
+test('调试树只列出保存的配置和可推断的入口，未配置完整的程序仍可编辑', () => {
+    const project = { run: './build/demo', debug: { targets: {
+        训练: { language: 'python', program: 'train.py' }, 验证: { language: 'python', program: 'train.py' },
+        仿真: { language: 'cpp' }
+    } } };
+    const options = { tree: true, source: 'train.py', scripts: ['helper.py'] };
+    const programs = debugPrograms(project, options);
+    assert.deepEqual(programs.map(p => [p.target, p.label]), [
+        ['训练', 'train.py'], ['验证', 'train.py'], ['仿真', 'build/demo']
+    ]);
+    project.run = '@task:train';
+    assert.equal(debugPrograms(project, options)[2].label, '');
+    assert.deepEqual(debugPrograms({}, { tree: true, source: 'src/app.py' }).map(p => p.source), ['src/app.py']);
+    assert.throws(() => debugPrograms({ debug: { targets: { broken: null } } }), /language/);
 });
 
 test('初始化、预览、统计和监听选项的映射', () => {
@@ -64,11 +143,11 @@ test('从真实 CLI 初始化的配置读取任务，在本地展开工作流', 
     cli(root, 'init', '--host', 'test@builder.invalid', '--remote-dir', '~/work/demo');
     const file = path.join(root, '.rct/config.json');
     const config = JSON.parse(await fs.readFile(file, 'utf8'));
-    assert.deepEqual(Object.keys(schema.properties).filter(k => !['$schema', 'debug'].includes(k)).sort(), Object.keys(config).sort());
+    assert.deepEqual(Object.keys(schema.properties).filter(k => !['$schema', 'debug', 'index', 'testing'].includes(k)).sort(), Object.keys(config).sort());
     config.task = { train: ['@push', 'python3 train.py'], check: ['@build', '@test'] };
     await fs.writeFile(file, JSON.stringify(config));
     assert.deepEqual(await readProject(root), {
-        host: 'test@builder.invalid', directory: '~/work/demo', tasks: ['check', 'train'], standard: true
+        host: 'test@builder.invalid', port: null, directory: '~/work/demo', tasks: ['check', 'train'], standard: true
     });
     const argv = commandLine('task', { plan: true, name: 'train', args: ['--name', '模型 A'] });
     assert.match(cli(root, ...argv), /01  push[\s\S]*python3 train.py --name '模型 A'/);
@@ -76,6 +155,72 @@ test('从真实 CLI 初始化的配置读取任务，在本地展开工作流', 
         await fs.writeFile(file, source);
         assert.ok((await readProject(root)).error);
     }
+});
+
+test('VS Code 使用同一份离线计划，命名输入与原始参数分别传递', async t => {
+    const root = await project(t);
+    cli(root, 'init', '--host', 'test@builder.invalid', '--remote-dir', '~/work/demo');
+    const file = path.join(root, '.rct', 'config.json');
+    const config = JSON.parse(await fs.readFile(file, 'utf8'));
+    config.task = {
+        train: { description: '模型训练', inputs: { epochs: 1 }, steps: [{ run: 'echo train', args: true }] },
+        quick: [{ uses: '@task:train', with: { epochs: 2 } }]
+    };
+    await fs.writeFile(file, JSON.stringify(config));
+    assert.equal((await readProject(root)).descriptions.train, '模型训练');
+    const argv = commandLine('task', { name: 'train', values: { epochs: 4 }, args: ['--plan', 'a b'] });
+    assert.deepEqual(withFlags(argv, '--stats'), ['task', 'train', '--set', 'epochs=4', '--stats', '--', '--plan', 'a b']);
+    const plan = await inspectPlan(root, 'python3', argv);
+    assert.equal(plan.inputs.epochs.default, '1');
+    assert.equal(plan.steps[0].commands[0][1], "echo train --plan 'a b'");
+    assert.deepEqual((await inspectPlan(root, 'python3', ['task', 'quick'])).inputs, {});
+    await assert.rejects(inspectPlan(root, 'python3', ['shell']));
+    const prompted = await promptInputs({ uri: { fsPath: root } }, 'python3', ['task', 'train'], {
+        request: async (_, title, { fields }) => {
+            assert.equal(fields[0].key, 'epochs');
+            return { epochs: '4' };
+        }
+    });
+    assert.deepEqual(prompted, ['task', 'train', '--set', 'epochs=4']);
+    const proposed = structuredClone(config);
+    proposed.task['验证'] = ['@push', '@build', '@test'];
+    await inspectDefinition('python3', proposed, null);
+    assert.deepEqual(proposed.task.train, config.task.train);
+    assert.deepEqual(definitions(proposed)['task:验证'], ['@push', '@build', '@test']);
+    assert.deepEqual((await inspectDefinition('python3', proposed, 'task:验证')).steps.map(s => s.kind),
+        ['push', 'build', 'test']);
+    proposed.task['验证'] = {
+        inputs: { mode: { choices: ['full', 'fast'], default: 'fast' } },
+        steps: [{ run: 'false', if: { mode: 'full' }, matrix: { seed: [1, 2] } }, '@test']
+    };
+    const preview = values => inspectDefinition('python3', proposed, 'task:验证', values, root);
+    assert.deepEqual((await preview()).steps.map(s => s.enabled), [false, false, true]);
+    assert.deepEqual((await preview({ mode: 'full' })).steps.map(s => s.enabled), [true, true, true]);
+    await assert.rejects(preview({ mode: 'unknown' }), /full.*fast/);
+    assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')), config);
+    proposed.task['验证'] = ['@task:验证'];
+    await assert.rejects(inspectDefinition('python3', proposed, 'task:验证'), /循环引用/);
+});
+
+test('侧边栏改名覆盖任务、内置流程、调试和测试准备，保留同名 Shell 文本', () => {
+    const config = {
+        task: { train: 'echo hello', other: { steps: [
+            { uses: '@task:train', name: '训练' }, { run: '@task:train' }, 'echo @task:train', '@@task:train'
+        ] } },
+        dev: '@task:train', build: ['@task:train', '@run'], watch: { steps: '@task:train' },
+        debug: { cpp: { build: '@task:train' }, targets: { demo: { build: ['@task:train'], args: ['@task:train'] } } },
+        testing: { prepare: ['@task:train'] }
+    };
+    const next = renameTask(config, 'train', '训练');
+    assert.equal(config.task.train, 'echo hello');
+    assert.equal(next.task.train, undefined);
+    assert.equal(next.task.训练, 'echo hello');
+    assert.equal(next.task.other.steps[0].uses, '@task:训练');
+    assert.deepEqual(next.task.other.steps.slice(1), config.task.other.steps.slice(1));
+    assert.deepEqual([next.dev, next.build[0], next.watch.steps, next.debug.cpp.build,
+        next.debug.targets.demo.build[0], next.testing.prepare[0]], Array(6).fill('@task:训练'));
+    assert.deepEqual(next.debug.targets.demo.args, ['@task:train']);
+    assert.throws(() => renameTask(config, 'train', 'other'), /任务名/);
 });
 
 test('编译历史只显示合法日志的首行，最新在前，忽略符号链接', async t => {
@@ -132,15 +277,22 @@ test('真实后台运行读取认证提示、运行阶段和退出码，独立�
         'echo "ok-err" >&2',
         'exit 23'
     ].join('\n'), {mode: 0o755});
-    let output = '', prompt;
+    let output = '', prompt, requestedRoot;
     const runner = new Runner(path.resolve(__dirname, '../vscode'), request => {
         prompt = request.prompt;
+        requestedRoot = request.root;
         return 'temporary-test-answer';
     }, text => { output += text; }, () => {});
     t.after(() => runner.dispose());
     const job = runner.start(root, python, ['run'], 'run');
+    assert.equal(runner.start(root, python, ['run'], 'run'), job);
     assert.equal(await job.done, 23);
+    assert.equal(await runner.start(root, python, ['logs'], 'logs').done, 0);
+    assert.equal(await runner.start(root, python, ['dev', '--plan'], 'preview').done, 0);
+    assert.equal(runner.lastRunnable.get(root), job);
+    assert.equal(runner.current(root), job);
     assert.equal(prompt, 'password:');
+    assert.equal(requestedRoot, root);
     assert.equal(job.stages[0].status, 'failed');
     assert.equal(job.stages[0].name, '运行');
     assert.doesNotMatch(output, /temporary-test-answer|\[统计\]/);

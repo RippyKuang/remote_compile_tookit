@@ -2,7 +2,10 @@
 """通过 OpenSSH 和 rsync 在远程机器上构建本地项目。"""
 
 import argparse
+import base64
+import fcntl
 import fnmatch
+import itertools
 import json
 import os
 import re
@@ -18,17 +21,19 @@ import sys
 import tempfile
 import time
 import zlib
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
 
-VERSION = "0.5.1"
+VERSION = "0.7.5"
 CONFIG = Path(".rct/config.json")
 OUTPUT = Path(".rct/out")
-DEFAULT_BUILD = (
+INDEX = Path(".rct/index")
+LEGACY_BUILD = (
     "([ -f build/CMakeCache.txt ] && ([ -f build/Makefile ] || [ -f build/build.ninja ]) "
     "|| cmake -S . -B build) && cmake --build build --parallel"
 )
+DEFAULT_BUILD = LEGACY_BUILD.replace("cmake -S . -B build", "cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
 DEFAULT_TEST = "ctest --test-dir build --output-on-failure --no-tests=error"
 DEFAULT_DEV = ["@push", "@build", "@run"]
 DEFAULT_WATCH = ["@push", "@build"]
@@ -40,12 +45,13 @@ CCACHE_TASKS = {
         'if ! grep -qsx "CMAKE_C_COMPILER_LAUNCHER:STRING=$launcher" build/CMakeCache.txt || '
         '! grep -qsx "CMAKE_CXX_COMPILER_LAUNCHER:STRING=$launcher" build/CMakeCache.txt || '
         '([ ! -f build/Makefile ] && [ ! -f build/build.ninja ]); then '
-        'cmake -S . -B build -DCMAKE_C_COMPILER_LAUNCHER:STRING="$launcher" '
+        'cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_C_COMPILER_LAUNCHER:STRING="$launcher" '
         '-DCMAKE_CXX_COMPILER_LAUNCHER:STRING="$launcher"; fi',
     ],
     "cache-stats": "ccache -s",
 }
-PHASES = {"build": "编译", "run": "运行", "test": "测试", "task": "任务", "shell": "终端"}
+PHASES = {"build": "编译", "run": "运行", "test": "测试", "task": "任务", "shell": "终端", "index": "同步代码补全"}
+BUILTIN_STEPS = ("push", "pull", "index")
 ALWAYS_EXCLUDE = [".git", ".rct", ".ssh", ".aws"]
 DEFAULT_EXCLUDES = [
     "/build/", "/cmake-build-*/", ".env", ".env.*", ".venv/", "__pycache__/",
@@ -78,6 +84,8 @@ def parse_args():
     pull.add_argument("paths", nargs="*", help="远程项目内的相对路径，替代配置中的 artifacts")
     for command in (push, pull):
         command.add_argument("--dry-run", action="store_true", help="预览文件变化")
+    index = commands.add_parser("index", help="同步 C/C++ 编译数据库和生成的头文件")
+    index.add_argument("--configure", action="store_true", help="先上传源码并用 CMake 生成编译数据库")
 
     build = commands.add_parser("build", help="执行编译工作流")
     run = commands.add_parser("run", help="执行运行工作流")
@@ -90,6 +98,16 @@ def parse_args():
     task = commands.add_parser("task", help="列出或执行配置中 task 字段定义的工作流")
     task.add_argument("name", nargs="?", help="任务名称，省略时列出可用任务")
     task.add_argument("--list", action="store_true", help="只在本地列出任务名")
+    task.add_argument("--detach", action="store_true", help="在远端后台运行，断开 SSH 后仍继续执行")
+    jobs = commands.add_parser("jobs", help="查看后台任务、服务器资源、输出和退出状态")
+    jobs.add_argument("id", nargs="?", help="后台任务编号，省略时列出最近的任务")
+    operations = jobs.add_mutually_exclusive_group()
+    operations.add_argument("-f", "--follow", action="store_true", help="跟踪输出，断线后从上次位置继续")
+    operations.add_argument("--stop", action="store_true", help="请求终止该任务及其子进程")
+    operations.add_argument("--pull", action="store_true", help="下载此任务声明的产物")
+    operations.add_argument("--json", action="store_true", help="以 JSON 输出状态，不显示日志")
+    jobs.add_argument("--tail", type=int, metavar="N", help="初次显示末尾 N 行，默认 100。0 表示只显示状态")
+    jobs.add_argument("--retries", type=int, default=8, help="跟踪日志时连续重连次数上限，默认 8")
     dev = commands.add_parser("dev", help="执行开发工作流，默认上传、编译并运行")
     watch = commands.add_parser("watch", help="保存后执行 watch 工作流，默认上传并编译")
     watch.add_argument("--initial", action="store_true", help="启动时立即执行一轮")
@@ -102,8 +120,11 @@ def parse_args():
         command.add_argument("--pull", action="store_true", help="编译成功后下载产物，再执行后续操作")
     for command in (build, run, test, task, dev, watch):
         command.add_argument("--plan", action="store_true", help="在本地展开工作流，不连接服务器")
+        command.add_argument("--json", action="store_true", help="以 JSON 输出 --plan 的结果")
+        command.add_argument("--set", dest="values", action="append", metavar="名称=值", default=[],
+                             help="给工作流的 inputs 传值，可重复使用")
         command.add_argument("--no-map", action="store_true", help="保留编译诊断中的远程路径")
-    for command in (push, pull, build, run, test, task, dev, watch):
+    for command in (push, pull, build, run, test, task, dev, watch, index):
         command.add_argument("--stats", action="store_true", help="在标准错误输出各阶段耗时和传输量")
     for command in (build, run, test, task, dev, watch, shell):
         help_text = "不分配远程终端，分开输出 stdout 和 stderr"
@@ -121,7 +142,19 @@ def parse_args():
     args = parser.parse_args(argv)
     if extra:
         args.args.extend(extra)
-    if args.action == "task" and ((args.list and args.name) or (not args.name and (args.args or args.plan))):
+    if args.action == "jobs":
+        if args.id is not None and not re.fullmatch(r"[0-9a-f]{12}", args.id):
+            parser.error("任务编号应为 rct jobs 列出的 12 位小写十六进制字符串")
+        if not args.id and (args.follow or args.stop or args.pull or args.tail is not None):
+            parser.error("请提供后台任务编号")
+        if args.tail is not None and (args.pull or args.stop or args.json or not 0 <= args.tail <= 100000):
+            parser.error("--tail 仅用于查看日志，取值范围 0 到 100000")
+        if not 0 <= args.retries <= 100:
+            parser.error("--retries 取值范围为 0 到 100")
+    elif getattr(args, "json", False) and not args.plan:
+        parser.error("--json 需要与 --plan 一起使用")
+    if args.action == "task" and ((args.list and args.name) or
+                                  (not args.name and (args.args or args.plan or args.values or args.detach))):
         parser.error("请使用 rct task --list 或 rct task <名称> [--plan] [-- 参数...]")
     if args.action == "logs" and (args.limit < 1 or
                                   (args.index is not None and (args.last or args.index < 1))):
@@ -181,6 +214,7 @@ def parse_config(config):
     if not isinstance(result["log_builds"], bool):
         raise ValueError("log_builds 应为 true 或 false")
     validate_workflows(result)
+    index_options(result)
     return result
 
 
@@ -232,6 +266,157 @@ def notice(message):
     print(message, file=sys.stderr, flush=True)
 
 
+def checked_text(value, field):
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"{field} 应为非空字符串")
+    return value
+
+
+def check_fields(data, allowed, field):
+    extra = set(data) - set(allowed)
+    if extra:
+        raise ValueError(f"{field} 不支持字段 {', '.join(sorted(extra))}")
+
+
+def scalar(value, field):
+    if isinstance(value, str) and "\0" not in value:
+        return value
+    if type(value) in (bool, int, float):
+        return json.dumps(value, allow_nan=False)
+    raise ValueError(f"{field} 应为字符串、数字或布尔值")
+
+
+def parameters(data, field, parse=scalar, *, fold=True):
+    if not isinstance(data, dict):
+        raise ValueError(f"{field} 应为对象")
+    result = {}
+    keys = set()
+    for key, value in data.items():
+        identity = key.upper() if fold else key
+        if not re.fullmatch(r"[A-Za-z_]\w*", key, re.ASCII) or identity in keys:
+            raise ValueError(f"{field} 中的名称 {key!r} 无效或重复")
+        keys.add(identity)
+        result[key] = parse(value, field + "." + key)
+    return result
+
+
+def choices(value, field):
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"{field} 应为非空数组")
+    return [scalar(v, field) for v in value]
+
+
+def input_spec(value, field):
+    if not isinstance(value, dict):
+        value = {"default": value}
+    check_fields(value, ("description", "default", "choices"), field)
+    spec = {}
+    if "description" in value:
+        spec["description"] = checked_text(value["description"], field + ".description")
+    if "choices" in value:
+        spec["choices"] = choices(value["choices"], field + ".choices")
+    if "default" in value:
+        spec["default"] = scalar(value["default"], field + ".default")
+        if "choices" in spec and spec["default"] not in spec["choices"]:
+            raise ValueError(f"{field}.default 不在 choices 范围内")
+    return spec
+
+
+def reference(line):
+    return line[1:] if line.startswith("@") and not line.startswith("@@") else None
+
+
+def structured_step(data, field, inputs):
+    if not isinstance(data, dict) or ("run" in data) == ("uses" in data):
+        raise ValueError(f"{field} 请指定 run 命令或 uses 引用，两者只能选一个")
+    step = dict(data)
+    common = {"name", "if", "changes"}
+    policy = {"when", "allow_failure"}
+    if "name" in data and re.search(r"[\r\n]", checked_text(data["name"], field + ".name")):
+        raise ValueError(f"{field}.name 不能包含换行")
+    if "if" in data:
+        step["if"] = parameters(data["if"], field + ".if")
+        for key, value in step["if"].items():
+            if key not in inputs:
+                raise ValueError(f"{field}.if 未声明输入 {key}")
+            if "choices" in inputs[key] and value not in inputs[key]["choices"]:
+                raise ValueError(f"{field}.if 的 {key} 不在 choices 范围内")
+    if "changes" in data:
+        if not isinstance(data["changes"], list) or not data["changes"]:
+            raise ValueError(f"{field}.changes 应为非空路径模式数组")
+        for pattern in data["changes"]:
+            checked_text(pattern, field + ".changes")
+    if data.get("when", "success") not in ("success", "failure", "always"):
+        raise ValueError(f"{field}.when 应为 success、failure 或 always")
+    for flag in ("allow_failure", "args"):
+        if flag in data and type(data[flag]) is not bool:
+            raise ValueError(f"{field}.{flag} 应为布尔值")
+    if "env" in data:
+        step["env"] = parameters(data["env"], field + ".env", fold=False)
+    if "uses" in data:
+        ref = reference(checked_text(data["uses"], field + ".uses"))
+        if not ref:
+            raise ValueError(f"{field}.uses 应以 @ 开头")
+        if ref in BUILTIN_STEPS:
+            check_fields(data, common | policy | {"uses"} | ({"paths"} if ref == "pull" else set()), field)
+            if "paths" in data:
+                validate_paths(data["paths"])
+        else:
+            check_fields(data, common | {"uses", "with", "env"}, field)
+            step["with"] = parameters(data.get("with", {}), field + ".with")
+        return step
+    check_fields(data, common | policy | {"run", "cwd", "env", "args", "timeout", "retry", "retry_delay", "matrix"}, field)
+    checked_text(data["run"], field + ".run")
+    if "cwd" in data:
+        cwd = checked_text(data["cwd"], field + ".cwd")
+        if cwd.startswith(("~", "/")) or ".." in PurePosixPath(cwd).parts:
+            raise ValueError(f"{field}.cwd 必须是远程项目内的相对路径")
+    for key, low, high in (("timeout", 1, 604800), ("retry", 0, 10), ("retry_delay", 0, 300)):
+        if key in data and (type(data[key]) is not int or not low <= data[key] <= high):
+            raise ValueError(f"{field}.{key} 应为 {low} 至 {high} 的整数")
+    if "retry_delay" in data and not data.get("retry"):
+        raise ValueError(f"{field}.retry_delay 需要搭配 retry 使用")
+    if "matrix" in data:
+        matrix = parameters(data["matrix"], field + ".matrix", choices)
+        count = 1
+        for axis in matrix.values():
+            count *= len(axis)
+        if not matrix or count > 256:
+            raise ValueError(f"{field}.matrix 应展开为 1 至 256 组参数")
+        step["matrix"] = matrix
+    return step
+
+
+class Definition:
+    """规范化工作流，旧字符串数组仍在共享 Shell 中执行。"""
+
+    def __init__(self, name, data):
+        self.inputs = {}
+        self.env = {}
+        self.description = ""
+        if isinstance(data, dict):
+            check_fields(data, {"description", "steps", "inputs", "env"}, name)
+            if "description" in data:
+                self.description = checked_text(data["description"], name + ".description")
+            self.inputs = parameters(data.get("inputs", {}), name + ".inputs", input_spec)
+            self.env = parameters(data.get("env", {}), name + ".env", fold=False)
+            data = data.get("steps")
+        if isinstance(data, str):
+            data = [data]
+        if not isinstance(data, list) or not data:
+            raise ValueError(f"{name} 应为非空命令或步骤列表，工作流对象需要 steps")
+        self.lines = []
+        for number, line in enumerate(data, 1):
+            field = f"{name}[{number}]"
+            if isinstance(line, str):
+                checked_text(line, field)
+                item = {"uses": line} if reference(line) is not None else {"run": line[1:] if line.startswith("@@") else line}
+                item["inline"] = True
+            else:
+                item = structured_step(line, field, self.inputs)
+            self.lines.append((field, item))
+
+
 def workflows(config):
     entries = {name: config.get(name) for name in ("build", "run", "test", "dev", "watch")}
     if not isinstance(config["task"], dict):
@@ -240,18 +425,13 @@ def workflows(config):
         if not re.fullmatch(r"\w[\w.-]*", name):
             raise ValueError(f"任务名 {name!r} 应以字母、数字或下划线开头，只允许额外使用 . 和 -")
         entries[f"task:{name}"] = value
-    return {key: [value] if isinstance(value, str) else value for key, value in entries.items()}
-
-
-def reference(line):
-    # 只把整步的 @名称 当作引用。@@ 开头的命令保留一个字面量 @。
-    return line[1:] if line.startswith("@") and not line.startswith("@@") else None
+    return {key: Definition(key, value) for key, value in entries.items()}
 
 
 def validate_workflows(config):
-    """在上传和执行前检查完整引用图，限制过深嵌套和重复引用引起的膨胀。"""
+    """检查完整引用图，限制过深嵌套和重复引用引起的膨胀。"""
     definitions = workflows(config)
-    metrics = {"push": (1, 0), "pull": (1, 0)}
+    metrics = {name: (1, 0) for name in BUILTIN_STEPS}
 
     def visit(name, stack):
         if name in metrics:
@@ -263,17 +443,19 @@ def validate_workflows(config):
             raise ValueError(f"工作流循环引用 {chain}")
         if len(stack) >= 64:
             raise ValueError(f"工作流嵌套超过 64 层 {chain}")
-        lines = definitions[name]
-        if not isinstance(lines, list) or not lines:
-            raise ValueError(f"{name} 应为非空命令或步骤列表")
         size, depth = 0, 1
-        for i, line in enumerate(lines, 1):
-            if not isinstance(line, str) or not line.strip() or "\0" in line:
-                raise ValueError(f"{name} 第 {i} 步应为非空命令或引用")
-            ref = reference(line)
-            size += 1
-            if ref is not None:
+        for field, item in definitions[name].lines:
+            count = 1
+            for axis in item.get("matrix", {}).values():
+                count *= len(axis)
+            size += count
+            if "uses" in item:
+                ref = item["uses"][1:]
                 child_size, child_depth = visit(ref, (*stack, name))
+                for key, value in item.get("with", {}).items():
+                    spec = definitions[ref].inputs.get(key)
+                    if spec is None or ("choices" in spec and value not in spec["choices"]):
+                        raise ValueError(f"{field}.with 中的 {key} 未声明或不在 choices 范围内")
                 size += child_size
                 depth = max(depth, child_depth + 1)
                 if depth > 64:
@@ -285,57 +467,166 @@ def validate_workflows(config):
 
     for key in definitions:
         visit(key, ())
+    return definitions
 
 
 class Step:
     """一次文件传输或同一远端 Shell 内连续执行的命令。"""
 
-    def __init__(self, kind):
+    def __init__(self, kind, options=None, env=None, guards=(), prefix=""):
         self.kind = kind
         self.commands = []
+        self.options = options or {}
+        self.env = env or {}
+        self.guards = guards
+        self.name = " / ".join(filter(None, [prefix, self.options.get("name")]))
+        self.when = self.options.get("when", "success")
+
+    @property
+    def phase(self):
+        return self.name or {"push": "上传", "pull": "下载"}.get(self.kind) or PHASES[self.kind]
+
+    @property
+    def simple(self):
+        return not self.options and not self.guards and not self.name
+
+    def skip_reason(self, failed, changed):
+        if self.when != "always" and (self.when == "failure") != failed:
+            return "前序步骤失败" if failed else "前序步骤成功"
+        for condition, patterns in self.guards:
+            if not condition:
+                return "输入不匹配"
+            if patterns and changed is not None and not any(
+                fnmatch.fnmatchcase(str(path), pattern) for path in changed for pattern in patterns
+            ):
+                return "文件变化不匹配"
+        return ""
 
     def script(self):
-        if len(self.commands) == 1:
-            return self.commands[0][1]
-        # 保留 cd、export 等上下文。分别检查每一步的退出码，不改变用户的 Shell 选项。
         parts = []
+        if self.env:
+            parts.append("export " + " ".join(f"{k}={shlex.quote(v)}" for k, v in self.env.items()))
+        if "cwd" in self.options:
+            parts.append("cd " + shlex.quote("./" + self.options["cwd"]) + " || exit 1")
         for label, command in self.commands:
             parts.append(command)
-            parts.append('_rct_status=$?\nif [ "$_rct_status" -ne 0 ]; then\n'
-                         f"  printf '%s\\n' '[rct] {label} 执行失败' >&2\n"
-                         '  exit "$_rct_status"\nfi')
-        return "\n".join(parts)
+            if len(self.commands) > 1:
+                # 保留 cd、export 等上下文。分别检查退出码，不改变用户的 Shell 选项。
+                parts.append('_rct_status=$?\nif [ "$_rct_status" -ne 0 ]; then\n'
+                             f"  printf '%s\\n' '[rct] {label} 执行失败' >&2\n"
+                             '  exit "$_rct_status"\nfi')
+        script = "\n".join(parts)
+        timeout = self.options.get("timeout")
+        retries = self.options.get("retry", 0)
+        if timeout or retries:
+            script = "sh -c " + shlex.quote(script)
+        if timeout:
+            script = f"timeout -k 5s {timeout}s " + script
+        if retries:
+            delay = self.options.get("retry_delay", 1)
+            # 重试只发生在服务器上。断开 SSH 不会在本地重放已提交的命令。
+            script = f"""_rct_attempt=0
+while :; do
+  {script}
+  _rct_status=$?
+  if [ "$_rct_status" -eq 0 ] || [ "$_rct_attempt" -ge {retries} ]; then exit "$_rct_status"; fi
+  _rct_attempt=$((_rct_attempt + 1))
+  echo "[重试] $_rct_attempt/{retries}（退出码 $_rct_status）" >&2
+  sleep {delay} || exit 1
+done"""
+        return script
+
+
+def command_values(values):
+    result = {}
+    for pair in values:
+        key, sep, value = pair.partition("=")
+        if not sep or not key or key in result:
+            raise ValueError("--set 需要不重复的 名称=值")
+        result[key] = value
+    return result
 
 
 def make_plan(config, args):
     """把命令、命名任务和监听的单轮工作流展开成同一份顺序执行计划。"""
-    definitions = workflows(config)
+    definitions = validate_workflows(config)
     steps = []
     visited = set()
     run_start = None
+    supplied = command_values(getattr(args, "values", []))
+    inputs = {}
+    receivers = []
 
-    def expand(name, block=None):
+    def expand(name, block=None, env=None, bindings=None, guards=(), prefix="", parent=None):
         nonlocal run_start
         visited.add(name)
-        if name in ("push", "pull"):
-            steps.append(Step(name))
-            return
         if name == "run":
             run_start = len(steps)
-        if block is None:
-            block = Step(name if name in PHASES else "task")
-        for i, line in enumerate(definitions[name], 1):
-            ref = reference(line)
-            if ref is None:
+        definition = definitions[name]
+        env = {**(env or {}), **definition.env}
+        local = {}
+        for key, spec in definition.inputs.items():
+            if bindings and key in bindings:
+                value = bindings[key]
+            else:
+                if key in inputs and inputs[key] != spec:
+                    raise ValueError(f"输入 {key} 存在不同定义，请用 uses 和 with 明确指定其中一处")
+                inputs[key] = spec
+                value = supplied.get(key, spec.get("default"))
+            if value is None:
+                if not getattr(args, "plan", False):
+                    raise ValueError(f"缺少 {name} 的输入 {key}，请使用 --set {key}=值")
+                value = f"<{key}>"
+            elif "choices" in spec and value not in spec["choices"]:
+                raise ValueError(f"{name} 的输入 {key} 应为 {', '.join(spec['choices'])} 之一")
+            local[key] = value
+            env["RCT_INPUT_" + key.upper()] = value
+        kind = parent or (name if name in PHASES else "task")
+
+        def fresh():
+            return Step(kind, env=env, guards=guards, prefix=prefix)
+
+        block = block or fresh()
+        for field, item in definition.lines:
+            inline = item.get("inline")
+            if inline and "run" in item:
                 if not block.commands:
                     steps.append(block)
-                block.commands.append((f"{name}[{i}]", line[1:] if line.startswith("@@") else line))
-            elif ref.startswith("task:"):
-                # 内联任务继承调用方的阶段和 Shell，包括编译路径映射。
-                block = expand(ref, block)
+                block.commands.append((field, item["run"]))
+                continue
+            conditions = guards
+            if "if" in item or "changes" in item:
+                match = all(local[k] == v for k, v in item.get("if", {}).items())
+                conditions = (*guards, (match, item.get("changes", [])))
+            if "uses" in item:
+                ref = item["uses"][1:]
+                if ref in BUILTIN_STEPS:
+                    visited.add(ref)
+                    steps.append(Step(ref, None if inline else item, guards=conditions, prefix=prefix))
+                elif inline and ref.startswith("task:") and not (definitions[ref].env or definitions[ref].inputs):
+                    block = expand(ref, block, env, guards=conditions, prefix=prefix, parent=kind)
+                    continue
+                else:
+                    child_prefix = " / ".join(filter(None, [prefix, item.get("name")]))
+                    expand(ref, env={**env, **item.get("env", {})}, bindings=item.get("with"),
+                           guards=conditions, prefix=child_prefix, parent=kind if ref.startswith("task:") else None)
             else:
-                expand(ref)
-                block = Step(block.kind)
+                matrix = item.get("matrix", {})
+                group = []
+                for combination in itertools.product(*matrix.values()):
+                    values = dict(zip(matrix, combination))
+                    scoped = {**env, **item.get("env", {})}
+                    scoped.update({"RCT_MATRIX_" + k.upper(): v for k, v in values.items()})
+                    step = Step(kind, item, scoped, conditions, prefix)
+                    if values:
+                        suffix = ", ".join(f"{k}={v}" for k, v in values.items())
+                        step.name = (step.name or field) + " [" + suffix + "]"
+                    step.commands.append((field, item["run"]))
+                    steps.append(step)
+                    group.append(step)
+                if item.get("args"):
+                    receivers.append(group)
+            block = fresh()
         return block
 
     root = f"task:{args.name}" if args.action == "task" else args.action
@@ -346,19 +637,53 @@ def make_plan(config, args):
         expand("run")
     if getattr(args, "pull", False) and "pull" not in visited:
         steps.insert(run_start if run_start is not None else len(steps), Step("pull"))
+    unknown = supplied.keys() - inputs.keys()
+    if unknown:
+        raise ValueError(f"未声明的输入 {', '.join(sorted(unknown))}")
+    args.inputs = inputs
     if getattr(args, "args", None):
-        target = next((s for s in reversed(steps) if s.commands and
-                       (args.action not in ("dev", "watch") or s.kind == "run")), None)
-        if target is None:
-            raise ValueError("找不到接收参数的命令，dev 和 watch 需要 @run 或 --run")
-        label, command = target.commands[-1]
-        target.commands[-1] = (label, command.rstrip() + " " + shlex.join(args.args))
+        if len(receivers) > 1:
+            raise ValueError("有多个 args 为 true 的步骤，无法确定参数接收位置")
+        targets = receivers[0] if receivers else [next((s for s in reversed(steps) if s.commands and
+            s.when == "success" and (args.action not in ("dev", "watch") or s.kind == "run")), None)]
+        for target in targets:
+            if target is None:
+                raise ValueError("找不到接收参数的命令，dev 和 watch 需要 @run 或 --run")
+            label, command = target.commands[-1]
+            target.commands[-1] = (label, command.rstrip() + " " + shlex.join(args.args))
     return steps
 
 
-def print_plan(steps):
+def print_plan(steps, args):
+    if args.json:
+        data = [dict(kind=step.kind, name=step.phase, commands=step.commands, when=step.when,
+                     enabled=all(match for match, _ in step.guards),
+                     changes=[patterns for _, patterns in step.guards if patterns],
+                     **{k: step.options[k] for k in ("timeout", "retry", "allow_failure", "cwd", "paths")
+                        if k in step.options}) for step in steps]
+        print(json.dumps(dict(inputs=args.inputs, steps=data), ensure_ascii=False))
+        return
+    for key, spec in args.inputs.items():
+        print(f"输入  {key}  " + spec.get("description", "") + ("（必填）" if "default" not in spec else ""))
     for i, step in enumerate(steps, 1):
-        print(f"{i:02d}  {step.kind}")
+        notes = [step.name] if step.name else []
+        if step.when != "success":
+            notes.append({"failure": "失败时", "always": "始终执行"}[step.when])
+        if step.options.get("allow_failure"):
+            notes.append("允许失败")
+        if step.options.get("retry"):
+            notes.append(f"重试 {step.options['retry']} 次")
+        if step.options.get("timeout"):
+            notes.append(f"超时 {step.options['timeout']} 秒")
+        for field in ("paths", "cwd"):
+            if field in step.options:
+                notes.append(str(step.options[field]))
+        for match, patterns in step.guards:
+            if not match:
+                notes.append("输入不匹配")
+            if patterns:
+                notes.append("监听 " + ", ".join(patterns))
+        print(f"{i:02d}  {step.kind}" + ("  " + " · ".join(notes) if notes else ""))
         for label, command in step.commands:
             print(f"    {label}  {command}")
 
@@ -372,23 +697,26 @@ class Stats:
         self.started = time.monotonic()
         self.phase = None
         self.detail = ""
+        self.begun = 0
 
-    def start(self, phase, resume=False):
+    def start(self, phase, resume=False, category=None):
+        if not resume:
+            self.begun += 1
         if (self.enabled or self.observer) and not (resume and phase == self.phase):
             self.finish()
             self.phase = phase
             self.since = time.monotonic()
             if self.observer:
-                self.observer("phase", name=phase)
+                self.observer("phase", name=phase, category=category)
 
-    def finish(self, failed=False):
+    def finish(self, failed=False, ignored=False):
         if self.phase:
             elapsed = (time.monotonic() - self.since) * 1000
             status = "（未完成）" if failed else ""
             if self.enabled:
                 notice(f"[统计] {self.phase}{status} {elapsed:.0f} ms{self.detail}")
             if self.observer:
-                self.observer("finish", failed=failed, ms=round(elapsed), detail=self.detail.lstrip("，"))
+                self.observer("finish", failed=failed, ignored=ignored, ms=round(elapsed), detail=self.detail.lstrip("，"))
             self.phase = None
             self.detail = ""
 
@@ -609,8 +937,8 @@ class Project:
         # 继承标准流，避免在本地二次缓冲。
         subprocess.run(args, cwd=self.root, check=True)
 
-    def sync(self, paths=None, *, delete=False, dry_run=False, only=None, resume=False):
-        self.stats.start("上传" if paths is None else "下载", resume=resume)
+    def sync(self, paths=None, *, delete=False, dry_run=False, only=None, resume=False, phase=None):
+        self.stats.start(phase or ("上传" if paths is None else "下载"), resume=resume)
         # -s 用 rsync 协议传输路径，-1 比较纳秒，避免漏传同秒同大小的修改。
         cmd = [
             "rsync", "-ltOsi" if only else "-rltOsi", "--executability", "--safe-links", "--modify-window=-1",
@@ -654,7 +982,7 @@ class Project:
                 self.execute(*cmd)
 
     def start_phase(self, step):
-        self.stats.start(PHASES[step.kind])
+        self.stats.start(step.phase, category=step.kind)
         if step.kind == "build" and self.config["log_builds"]:
             self.history.start(self.source)
 
@@ -677,40 +1005,90 @@ class Project:
                 raise subprocess.CalledProcessError(proc.returncode, cmd)
             self.history.finish("成功")
 
-    def pipeline(self, args, steps, session=None, changed=None):
+    @contextmanager
+    def exclusive(self):
+        """同一工作区的终端和插件共享锁。进程退出时内核释放锁，不留锁文件。"""
+        fd = os.open(self.root / ".rct", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                notice("[排队] 等待当前项目的工作流完成…")
+                if self.observer:
+                    self.observer("queued")
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def pipeline(self, args, steps, session=None, changed=None, modified=None):
+        # 只锁住实际执行的一轮。监听空闲、交互终端与只读预览不占用执行权。
+        lock = args.action != "shell" and not getattr(args, "dry_run", False)
+        with self.exclusive() if lock else nullcontext():
+            self.execute_plan(args, steps, session, changed, modified)
+
+    def execute_plan(self, args, steps, session=None, changed=None, modified=None):
         self.stats = Stats(getattr(args, "stats", False), self.observer)
         if self.observer:
-            names = dict(PHASES, push="上传", pull="下载")
-            self.observer("begin", stages=[names[step.kind] for step in steps])
+            self.observer("begin", stages=[step.phase for step in steps])
         self.source = f"task {args.name}" if args.action == "task" else args.action
+        failure = None
         failed = True
         try:
             i = 0
             while i < len(steps):
                 step = steps[i]
                 i += 1
-                if session and step is session.upload:
-                    # 成功时跳过已随上传执行的步骤，回退时逐步使用普通 SSH。
-                    if session.cycle(changed):
-                        i += len(session.jobs)
-                elif step.kind == "push":
-                    self.sync(delete=getattr(args, "delete", False), dry_run=getattr(args, "dry_run", False))
-                elif step.kind == "pull":
-                    self.sync(getattr(args, "paths", None) or self.config["artifacts"],
-                              dry_run=getattr(args, "dry_run", False))
-                elif step.kind == "build" and i < len(steps) and steps[i].kind == "run":
-                    self.remote_command(args, step, steps[i].script())
-                    i += 1
-                else:
-                    self.remote_command(args, step)
+                reason = step.skip_reason(failure is not None, modified)
+                if reason:
+                    self.stats.finish()
+                    if not step.simple:
+                        notice(f"[跳过] {step.phase}（{reason}）")
+                    if self.observer:
+                        self.observer("skip", name=step.phase, detail=reason)
+                    continue
+                if step.name:
+                    notice(f"[步骤] {step.name}")
+                begun = self.stats.begun
+                try:
+                    if session and step is session.upload:
+                        if session.cycle(changed):
+                            i += len(session.jobs)
+                    elif step.kind == "push":
+                        self.sync(delete=getattr(args, "delete", False), dry_run=getattr(args, "dry_run", False),
+                                  phase=step.phase)
+                    elif step.kind == "pull":
+                        self.sync(step.options.get("paths") or getattr(args, "paths", None) or self.config["artifacts"],
+                                  dry_run=getattr(args, "dry_run", False), phase=step.phase)
+                    elif step.kind == "index":
+                        self.stats.start(step.phase)
+                        sync_index(self)
+                    elif (step.kind == "build" and step.simple and i < len(steps)
+                          and steps[i].kind == "run" and steps[i].simple):
+                        self.remote_command(args, step, steps[i].script())
+                        i += 1
+                    else:
+                        self.remote_command(args, step)
+                except subprocess.CalledProcessError as exc:
+                    # 合并的上传、编译、运行可能已经开始了多个阶段。
+                    i += max(0, self.stats.begun - begun - 1)
+                    self.history.finish(f"失败（退出码 {exc.returncode}）")
+                    # 中断和 SSH 状态不明时禁止继续向远端派发命令。
+                    if exc.returncode in (130, 255) or exc.returncode < 0:
+                        raise
+                    ignored = step.options.get("allow_failure", False)
+                    self.stats.finish(True, ignored)
+                    if ignored:
+                        notice(f"[允许失败] {step.phase}（退出码 {exc.returncode}）")
+                    elif failure is None:
+                        failure = exc
+            if failure:
+                raise failure
             failed = False
         except (BuildCancelled, KeyboardInterrupt):
             self.history.finish("已取消")
             if self.observer:
                 self.observer("cancel")
-            raise
-        except subprocess.CalledProcessError as exc:
-            self.history.finish(f"失败（退出码 {exc.returncode}）")
             raise
         finally:
             self.history.finish("未完成")
@@ -725,23 +1103,571 @@ class Project:
             self.execute(*self.ssh, "-O", "exit", self.host)
         elif action == "doctor":
             doctor(self)
+        elif action == "jobs":
+            manage_jobs(self, args)
         elif action == "task" and not args.name:
             names = sorted(self.config["task"])
             print("\n".join(names) if names else f"暂无任务，请在 {CONFIG} 的 task 字段中定义")
         elif action in ("push", "pull"):
             self.pipeline(args, [Step(action)])
+        elif action == "index":
+            steps = []
+            if args.configure:
+                database, _ = index_options(self.config)
+                if database.name != "compile_commands.json" or database.parent == PurePosixPath("."):
+                    raise ValueError("--configure 需要子目录中的 compile_commands.json")
+                generate = Step("build", {"name": "生成编译数据库"})
+                generate.commands.append(("index", "cmake -S . -B " + shlex.quote("./" + str(database.parent))
+                                          + " -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"))
+                steps = [Step("push"), generate]
+            args.no_tty = args.no_map = False
+            self.pipeline(args, [*steps, Step("index")])
         elif action == "shell":
             shell = Step("shell")
             shell.commands.append(("shell", 'exec "${SHELL:-/bin/sh}"'))
             self.pipeline(args, [shell])
         else:
             steps = make_plan(self.config, args)
+            detached = getattr(args, "detach", False)
+            if detached:
+                prepare, remote, paths = split_background(steps, self.config["artifacts"])
             if args.plan:
-                print_plan(steps)
+                print_plan(steps, args)
+            elif detached:
+                with self.exclusive():
+                    if prepare:
+                        self.execute_plan(args, prepare)
+                    submit_job(self, args, remote, paths)
             elif action == "watch":
                 watch(self, args, steps)
             else:
                 self.pipeline(args, steps)
+
+
+def split_background(steps, default_paths):
+    """传输和编译需要本地调度。后台脚本不能在用户离线时主动向本机发起连接。"""
+    first, last = 0, len(steps)
+    while first < last and steps[first].kind in ("push", "build", "index"):
+        first += 1
+    paths = default_paths
+    if first < last and steps[-1].kind == "pull":
+        paths = steps[-1].options.get("paths", default_paths)
+        last -= 1
+    commands = steps[first:last]
+    if not commands or any(not step.commands or step.kind == "build" for step in commands):
+        raise ValueError("后台任务需要远程命令。请将 @push、@build、@index 放在最前，@pull 只能放在末尾")
+    return steps[:first], commands, paths
+
+
+def remote_jobs():
+    """通过 SSH 传入的独立服务端脚本。每个任务一个监督进程，无常驻服务和开放端口。"""
+    import base64
+    import fcntl
+    import json
+    import os
+    from pathlib import Path
+    import re
+    import shutil
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    os.umask(0o077)
+    root = Path(".rct/jobs")
+    request = json.loads(sys.stdin.buffer.readline())
+    action = request["action"]
+    key = request.get("id")
+    if key is not None and not re.fullmatch("[0-9a-f]{12}", key):
+        raise ValueError("任务编号无效")
+
+    def send(event, **data):
+        print(json.dumps(dict(event=event, **data)), flush=True)
+
+    def record(folder):
+        path = folder / "status.json"
+        if folder.is_symlink() or path.is_symlink() or not path.is_file():
+            raise ValueError("找不到后台任务 " + folder.name)
+        job = json.loads(path.read_text(encoding="utf-8"))
+        if job["status"] == "running":
+            # 监督进程独占目录锁。服务器重启、进程被强杀时不会永远显示为运行中。
+            fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                job = json.loads(path.read_text(encoding="utf-8"))
+                if job["status"] == "running":
+                    job.update(status="interrupted", ended=path.stat().st_mtime)
+            except BlockingIOError:
+                pass
+            finally:
+                os.close(fd)
+        job["elapsed"] = max(0, int(job.get("ended", time.time()) - job["started"]))
+        return job
+
+    def machine():
+        result = {"cores": os.cpu_count(), "load": round(os.getloadavg()[0], 2), "gpus": []}
+        try:
+            def cpu():
+                counters = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+                return sum(counters), sum(counters[3:5])
+            before, idle = cpu()
+            info = {k.rstrip(":"): int(v) for k, v in re.findall(r"^(\w+):\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)}
+            total = info["MemTotal"]
+            result.update(memory=total // 1024, used=(total - info["MemAvailable"]) // 1024)
+            time.sleep(0.1)
+            after, idle_after = cpu()
+            if after > before:
+                result["cpu"] = round(100 * (1 - (idle_after - idle) / (after - before)))
+        except (OSError, KeyError, ValueError):
+            pass
+        if shutil.which("nvidia-smi"):
+            try:
+                gpu = subprocess.run(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
+                                      "--format=csv,noheader,nounits"], timeout=2, capture_output=True, text=True)
+                if gpu.returncode == 0:
+                    result["gpus"] = [line.split(", ") for line in gpu.stdout.splitlines() if line.count(", ") == 4]
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return result
+
+    # 首次上传前远程项目目录可能还不存在。查询资源不创建目录，也不读取登录目录中的任务。
+    try:
+        os.chdir(request["directory"])
+    except FileNotFoundError:
+        if action != "list":
+            raise
+        send("list", jobs=[], resources=machine())
+        return
+    if root.parent.is_symlink() or root.is_symlink():
+        raise ValueError("后台任务目录不能是符号链接")
+    if action == "list":
+        jobs = []
+        if root.is_dir():
+            dirs = (p for p in root.iterdir() if re.fullmatch("[0-9a-f]{12}", p.name) and not p.is_symlink())
+            for folder in dirs:
+                try:
+                    jobs.append(record(folder))
+                except (OSError, KeyError, ValueError):
+                    continue
+        jobs.sort(key=lambda job: job["started"], reverse=True)
+        send("list", jobs=jobs[:100], resources=machine())
+        return
+
+    folder = root / key
+    log = folder / "output.log"
+    stop = folder / "stop"
+
+    def save(job):
+        temp = folder / "status.tmp"
+        temp.write_text(json.dumps(job), encoding="utf-8")
+        temp.replace(folder / "status.json")
+
+    def terminate(child):
+        # 只向本进程新建、尚未回收的子进程组发信号，绝不信任磁盘中的 PID。
+        try:
+            os.killpg(child.pid, signal.SIGTERM)
+            time.sleep(0.5)
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait()
+
+    def supervise(job):
+        failed = 0
+        for number, step in enumerate(request["steps"], 1):
+            if stop.exists():
+                break
+            when = step["when"]
+            if not step["enabled"] or (when != "always" and bool(failed) != (when == "failure")):
+                continue
+            job.update(number=number, phase=step["name"])
+            save(job)
+            print(f"[{number}/{job['total']}] {step['name']}", flush=True)
+            child = subprocess.Popen([os.environ.get("SHELL") or "/bin/sh", "-c", step["script"]],
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+            try:
+                while child.poll() is None:
+                    if stop.exists():
+                        terminate(child)
+                        break
+                    time.sleep(0.15)
+            finally:
+                if child.returncode is None:
+                    terminate(child)
+            code = child.returncode
+            if code:
+                code = code if code >= 0 else 128 - code
+                print(f"[退出码 {code}] {step['name']}", flush=True)
+                if not step["allow_failure"]:
+                    failed = failed or code
+        if stop.exists():
+            return "stopped", 130
+        return ("failed" if failed else "succeeded"), failed
+
+    if action == "start":
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder.mkdir(mode=0o700)
+        fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        job = dict(id=key, name=request["name"], started=time.time(), status="running", code=None,
+                   number=0, phase="", total=len(request["steps"]), paths=request["paths"])
+        save(job)
+        read, write = os.pipe()
+        if os.fork():
+            os.close(write)
+            if os.read(read, 1) != b"1":
+                raise ValueError("后台任务未能启动，请检查任务状态 " + key)
+            os.close(read)
+            os.close(fd)
+            send("submitted", job=job)
+            return
+        try:
+            os.close(read)
+            os.setsid()
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            # 关闭所有 SSH 标准流后才通知父进程。SSH 退出不影响任务和日志。
+            with open(os.devnull, "rb") as source, log.open("xb") as sink:
+                os.dup2(source.fileno(), 0)
+                os.dup2(sink.fileno(), 1)
+                os.dup2(sink.fileno(), 2)
+            try:
+                os.write(write, b"1")
+            except BrokenPipeError:
+                pass  # 提交连接已断开，仍完成已接受的任务。
+            os.close(write)
+            try:
+                status, code = supervise(job)
+            except BaseException as error:
+                print("任务异常", error, file=sys.stderr, flush=True)
+                status, code = "failed", 1
+            job.update(status=status, code=code, ended=time.time())
+            save(job)
+        finally:
+            os._exit(0)
+
+    job = record(folder)
+    if action == "stop" and job["status"] == "running":
+        if not stop.exists():
+            with stop.open("xb"):
+                pass
+        for _ in range(50):
+            time.sleep(0.1)
+            job = record(folder)
+            if job["status"] != "running":
+                break
+    if action != "logs":
+        send("status", job=job)
+        return
+    if log.is_symlink() or not log.is_file():
+        raise ValueError("任务日志不可用")
+    with log.open("rb") as stream:
+        offset = request.get("offset")
+        size = stream.seek(0, os.SEEK_END)
+        if offset is None:
+            # 从文件末尾回读，首次最多显示 1 MiB。之后严格按字节偏移接续。
+            tail = request["tail"]
+            stream.seek(max(0, size - 1024 * 1024))
+            content = stream.read(size - stream.tell())
+            offset = size - sum(map(len, content.splitlines(keepends=True)[-tail:])) if tail else size
+        if not 0 <= offset <= size:
+            raise ValueError("日志长度发生变化，请重新打开任务")
+        stream.seek(offset)
+        send("status", job=job, offset=offset)
+        ping = time.monotonic()
+        while True:
+            data = stream.read(32768 if request["follow"] else min(32768, size - stream.tell()))
+            if data:
+                send("data", offset=stream.tell() - len(data), chunk=base64.b64encode(data).decode())
+                continue
+            job = record(folder)
+            if not request["follow"] or job["status"] != "running":
+                if request["follow"] and stream.tell() < os.fstat(stream.fileno()).st_size:
+                    continue
+                send("end", job=job)
+                return
+            if time.monotonic() - ping >= 3:
+                send("ping", job=job)
+                ping = time.monotonic()
+            time.sleep(0.25)
+
+
+JOB_STATES = {"running": "运行中", "succeeded": "已完成", "failed": "失败", "stopped": "已停止",
+              "interrupted": "意外中断"}
+
+
+def job_summary(job):
+    code = f"  退出码 {job['code']}" if job["code"] is not None else ""
+    return (f"{job['id']}  {job['name']}  {JOB_STATES.get(job['status'], job['status'])}  "
+            f"{job['number']}/{job['total']}  {job['phase']}  {job.get('elapsed', 0)} 秒{code}")
+
+
+def job_exchange(project, request, consume, reconnect=False):
+    import inspect
+    source = inspect.getsource(remote_jobs) + """
+try:
+    remote_jobs()
+except BrokenPipeError:
+    pass
+except (OSError, ValueError, KeyError) as error:
+    import sys
+    print('后台任务管理失败', error, file=sys.stderr)
+    sys.exit(2)
+"""
+    # 请求走标准输入，命令行不包含工作流参数，也不会将日志内容当控制消息解析。
+    request = dict(request, directory=project.remote)
+    script = f"exec python3 -I -u -c {shlex.quote(source)}"
+    cmd = [*project.ssh]
+    if reconnect:
+        cmd.append("-oBatchMode=yes")
+    cmd.extend(["-T", project.host, script])
+    finished = False
+    with subprocess.Popen(cmd, cwd=project.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        try:
+            try:
+                proc.stdin.write(json.dumps(request).encode() + b"\n")
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            for line in proc.stdout:
+                if not line.endswith(b"\n"):
+                    break
+                message = json.loads(line)
+                consume(message)
+                if message["event"] == "end" or request["action"] != "logs":
+                    finished = True
+        except BaseException:
+            proc.terminate()
+            raise
+        code = proc.wait()
+    if code or not finished:
+        raise subprocess.CalledProcessError(code or 255, "jobs")
+
+
+def submit_job(project, args, steps, paths):
+    key = secrets.token_hex(6)
+    notice(f"[后台] 提交 {args.name} · {key}。若确认中断，请先用 rct jobs 查询状态")
+    if project.observer:
+        project.observer("phase", name="提交后台任务")
+    started = time.monotonic()
+    commands = [dict(name=step.phase, script=step.script(), when=step.when,
+                     enabled=all(match for match, _ in step.guards),
+                     allow_failure=step.options.get("allow_failure", False)) for step in steps]
+    request = dict(action="start", id=key, name=args.name, steps=commands, paths=paths)
+
+    def submitted(message):
+        if message.get("event") != "submitted" or message.get("job", {}).get("id") != key:
+            raise ValueError("未收到服务器确认，请用 rct jobs 检查任务 " + key)
+        print(f"已提交 {key}，跟踪输出请运行 rct jobs {key} --follow")
+        print(f"任务完成后可运行 rct jobs {key} --pull 下载产物")
+        if project.observer:
+            project.observer("submitted", job=message["job"])
+            project.observer("finish", failed=False, ms=round(1000 * (time.monotonic() - started)), detail=key)
+
+    job_exchange(project, request, submitted)
+
+
+def manage_jobs(project, args):
+    if not args.id:
+        action = "list"
+    elif args.stop:
+        action = "stop"
+    elif args.json or args.pull:
+        action = "status"
+    else:
+        action = "logs"
+    request = dict(action=action, id=args.id, follow=args.follow, tail=100 if args.tail is None else args.tail)
+    retries = 0
+    last = None
+
+    def consume(message):
+        nonlocal retries, last
+        event = message.get("event")
+        if event == "list":
+            jobs, resources = message["jobs"], message["resources"]
+            if project.observer:
+                project.observer("jobs", jobs=jobs, resources=resources)
+            if not args.json:
+                if "cpu" in resources:
+                    print(f"CPU {resources['cpu']}% · {resources['cores']} 核 · "
+                          f"内存 {resources['used']}/{resources['memory']} MiB")
+                for gpu, name, usage, used, total in resources["gpus"]:
+                    print(f"GPU {gpu} {name} · {usage}% · 显存 {used}/{total} MiB")
+                print("\n".join(map(job_summary, jobs)) or "尚无后台任务")
+        elif event == "data":
+            if message["offset"] != request.get("offset"):
+                raise ValueError("收到的日志偏移不连续，已停止跟踪")
+            data = base64.b64decode(message["chunk"], validate=True)
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+            request["offset"] += len(data)
+            retries = 0
+        elif event in ("status", "end", "ping"):
+            job = message["job"]
+            if event == "status" and action == "logs":
+                request["offset"] = message["offset"]
+            if not args.json and (not last or job["status"] != last["status"]):
+                notice(job_summary(job))
+            if event == "ping":
+                retries = 0
+            last = job
+            if project.observer:
+                project.observer("remoteJob", job=job)
+        else:
+            raise ValueError("无法识别远端任务状态")
+        if args.json:
+            print(json.dumps({k: v for k, v in message.items() if k != "event"}, ensure_ascii=False))
+
+    while True:
+        try:
+            job_exchange(project, request, consume, reconnect=retries > 0)
+            break
+        except subprocess.CalledProcessError as exc:
+            if not args.follow or exc.returncode != 255 or retries >= args.retries:
+                raise
+            delay = min(15, 2 ** retries)
+            retries += 1
+            notice(f"[后台] 日志连接中断，{delay} 秒后重连（{retries}/{args.retries}）")
+            time.sleep(delay)
+    if args.pull:
+        paths = last["paths"]
+        validate_paths(paths)
+        args.paths = paths
+        project.pipeline(args, [Step("pull")])
+    if args.follow and last["status"] != "succeeded":
+        code = last.get("code")
+        raise subprocess.CalledProcessError(code if type(code) is int and 0 < code <= 255 else 1, "jobs")
+
+
+def index_options(config):
+    options = config.get("index", {})
+    if not isinstance(options, dict):
+        raise ValueError("index 应为对象")
+    check_fields(options, {"database", "headers"}, "index")
+    path = options.get("database", "build/compile_commands.json")
+    validate_paths([path])
+    database = PurePosixPath(path)
+    default = [str(database.parent)] if database.parent != PurePosixPath(".") else []
+    headers = options.get("headers", default)
+    if headers != []:
+        validate_paths(headers)
+    for item in [path, *headers]:
+        if set(PurePosixPath(item).parts) & set(ALWAYS_EXCLUDE) or re.search(r"[\r\n]", item):
+            raise ValueError(f"index 路径包含保留目录或换行 {item!r}")
+    return database, [PurePosixPath(folder) for folder in headers]
+
+
+def local_compilation(row, remote, root, headers):
+    """仅提取代码分析需要的参数。丢弃远端编译器、插件、响应文件、输出和链接参数。"""
+    if not isinstance(row, dict):
+        raise ValueError("编译数据库条目应为对象")
+    directory = PurePosixPath(checked_text(row.get("directory"), "directory"))
+    directory = remote / directory
+
+    def local_path(value):
+        path = PurePosixPath(os.path.normpath(str(directory / value)))
+        try:
+            rel = path.relative_to(remote)
+        except ValueError:
+            return str(path)
+        if any(rel == h or h in rel.parents for h in headers):
+            return str(root / INDEX / "headers" / rel)
+        return str(root / rel)
+
+    file = PurePosixPath(os.path.normpath(str(directory / checked_text(row.get("file"), "file"))))
+    if remote not in file.parents:
+        return None
+    local = root / file.relative_to(remote)
+    args = row.get("arguments")
+    if args is None:
+        args = shlex.split(checked_text(row.get("command"), "command"))
+    if not isinstance(args, list) or not args or not all(isinstance(a, str) and "\0" not in a for a in args):
+        raise ValueError("编译数据库的 arguments 应为非空字符串数组")
+    compiler = "cc" if file.suffix == ".c" else "c++"
+    for arg in args[:3]:
+        match = re.fullmatch(r"(clang\+\+|clang|gcc|g\+\+|cc|c\+\+)(?:-\d+)?", PurePosixPath(arg).name)
+        if match and shutil.which(match[1]):
+            compiler = match[1]
+            break
+    command = [shutil.which(compiler) or compiler]
+    path_flags = ("-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-I", "--sysroot")
+    tokens = iter(args[1:])
+    for arg in tokens:
+        if arg in ("-Xclang", "-Xpreprocessor", "-o", "-MF", "-MT", "-MQ", "-include-pch"):
+            next(tokens, None)
+        elif arg in ("-D", "-U", "-x", "-std"):
+            command.extend((arg, next(tokens, "")))
+        elif arg.startswith(("-D", "-U", "-std=", "-stdlib=", "-xc", "-fopenmp=")) or arg in (
+                "-pthread", "-fopenmp", "-m32", "-m64", "-fno-exceptions", "-fno-rtti", "-nostdinc", "-nostdinc++"):
+            command.append(arg)
+        else:
+            for flag in path_flags:
+                if arg.startswith(flag):
+                    value = arg[len(flag):].lstrip("=") if arg != flag else next(tokens, "")
+                    if value:
+                        command.extend((flag, local_path(value)))
+                    break
+    command.extend(["-c", str(local)])
+    return {"directory": str(root), "file": str(local), "command": shlex.join(command)}
+
+
+def sync_index(project):
+    database, headers = index_options(project.config)
+    # 获取物理路径以支持 ~/、别名和符号链接。原始数据库只读入内存，不交给本地 Shell。
+    source = shlex.quote("./" + str(database))
+    script = (f"cd {shlex.quote(project.remote)} || exit 1\n"
+              f"test -f {source} && test ! -L {source} || exit 42\n"
+              f"printf '\\nRCT_INDEX\\n%s\\n' \"$(pwd -P)\" && cat {source}")
+    result = subprocess.run([*project.ssh, "-T", project.host, script], cwd=project.root, stdout=subprocess.PIPE)
+    if result.returncode == 42:
+        notice(f"[补全] 找不到 {database}，CMake 项目可运行 rct index --configure 生成")
+        if project.observer:
+            project.observer("missingIndex")
+    result.check_returncode()
+    raw = result.stdout.partition(b"\nRCT_INDEX\n")[2]
+    remote, _, content = raw.partition(b"\n")
+    if not remote.startswith(b"/"):
+        raise ValueError("无法获取远程项目路径")
+    rows = json.loads(content)
+    if not isinstance(rows, list):
+        raise ValueError("编译数据库应为 JSON 数组")
+    root = project.root
+    entries = [local_compilation(row, PurePosixPath(os.fsdecode(remote)), root, headers) for row in rows]
+    entries = [row for row in entries if row]
+    if not entries:
+        raise ValueError("编译数据库中没有当前项目的源文件")
+    cache = root / INDEX
+    if cache.is_symlink() or (cache.exists() and not (cache / ".generated").is_file()):
+        raise ValueError(f"请移开已有的 {cache} 后再同步")
+    with tempfile.TemporaryDirectory(dir=cache.parent, prefix="index-") as tmp:
+        staging = Path(tmp) / "new"
+        dest = staging / "headers"
+        dest.mkdir(parents=True)
+        if headers:
+            # 仅取头文件，忽略链接、目标文件和 CMake 内部探测目录。
+            cmd = ["rsync", "-rtOs", "--relative", "--prune-empty-dirs", "-e", " ".join([*project.ssh, "-T"])]
+            if project.config["compress"]:
+                cmd.append("--compress-level=1")
+            cmd.extend(f"--exclude={pat}" for pat in [*ALWAYS_EXCLUDE, "CMakeFiles/"])
+            cmd.append("--include=*/")
+            cmd.extend("--include=*." + ext for ext in ("h", "hh", "hpp", "hxx", "ipp", "inl", "inc", "cuh", "tpp", "tcc", "def"))
+            cmd.extend(["--exclude=*", "--"])
+            cmd.extend(f"{project.host}:{project.remote}/./{folder}/" for folder in headers)
+            project.execute(*cmd, str(dest) + "/")
+        (staging / "compile_commands.json").write_text(json.dumps(entries, ensure_ascii=False, indent=2) + "\n",
+                                                       encoding="utf-8")
+        (staging / ".generated").touch()
+        old = Path(tmp) / "previous"
+        if cache.exists():
+            cache.rename(old)
+        try:
+            staging.rename(cache)
+        except BaseException:
+            if old.exists():
+                old.rename(cache)
+            raise
+    notice(f"[补全] 已映射 {len(entries)} 条编译命令至 {cache / 'compile_commands.json'}")
+    if project.observer:
+        project.observer("indexed", count=len(entries))
 
 
 def doctor(project):
@@ -810,7 +1736,7 @@ done
     states = {"writable": "可写", "creatable": "尚不存在，首次上传时可创建"}
     state = states.get(info.get("directory"))
     check(state, f"远程目录 {project.remote} {state or '不可用，请检查目录类型和权限'}")
-    build = "\n".join(step.script() for step in make_plan(project.config, argparse.Namespace(action="build"))
+    build = "\n".join(step.script() for step in make_plan(project.config, argparse.Namespace(action="build", plan=True))
                       if step.kind == "build")
     check(True, f"工作流引用有效，已定义 {len(project.config['task'])} 个任务")
     for tool in ("ctest", "ccache"):
@@ -1017,10 +1943,10 @@ class UploadSession:
             if not interactive and not args.cancel_on_save:
                 # 连续的非交互阶段共用通道，遇到下一次文件传输就交回本地。
                 for step in following:
-                    if not step.commands:
+                    if not step.commands or not step.simple:
                         break
                     self.jobs.append(step)
-            elif following and following[0].kind == "build":
+            elif following and following[0].kind == "build" and following[0].simple:
                 # 取消消息可能晚到。取消模式下保持单个编译任务，避免误杀后续程序。
                 if args.cancel_on_save:
                     self.cancel_watcher = watcher
@@ -1428,7 +2354,8 @@ def watch(project, args, steps):
     watcher = Watcher(project)
     session = None
     try:
-        if not args.rsync_only and any(step.kind == "push" for step in steps):
+        uploads_in_plan = [step for step in steps if step.kind == "push"]
+        if not args.rsync_only and uploads_in_plan and uploads_in_plan[0].simple:
             session = UploadSession(project, args, watcher, steps)
         previous = watcher.snapshot()
         mode = "inotify" if watcher.fd is not None else "定时扫描"
@@ -1439,6 +2366,7 @@ def watch(project, args, steps):
         initial = args.initial
         while True:
             uploads = None
+            changed = None
             if not initial:
                 notice("[监听] 等待文件变化…")
                 if project.observer:
@@ -1453,7 +2381,7 @@ def watch(project, args, steps):
                     uploads = changed
             initial = False
             try:
-                project.pipeline(args, steps, session=session, changed=uploads)
+                project.pipeline(args, steps, session=session, changed=uploads, modified=changed)
                 notice("[监听] 本轮成功")
             except BuildCancelled:
                 watcher.restart = True

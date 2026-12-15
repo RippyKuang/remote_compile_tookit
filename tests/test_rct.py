@@ -70,6 +70,110 @@ class RctTest(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
+    def launch_job(self, *flags):
+        result = self.cli("task", "train", "--detach", *flags)
+        key = result.stdout.split("已提交 ", 1)[1].split("，")[0]
+        self.assertRegex(key, r"^[0-9a-f]{12}$")
+        return key
+
+    def test_jobs_before_first_push_reports_resources_without_creating_project(self):
+        self.init()
+        unrelated = self.home / ".rct/jobs/123456789abc"
+        unrelated.mkdir(parents=True)
+        (unrelated / "status.json").write_text(json.dumps({"status": "succeeded", "started": 1}))
+        result = json.loads(self.cli("jobs", "--json").stdout)
+        self.assertIn("cores", result["resources"])
+        self.assertEqual(result["jobs"], [])
+        self.assertFalse(self.remote.exists())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_background_job_survives_submission_and_reports_result(self):
+        self.init()
+        self.configure(task={"train": {"inputs": {"epochs": 2}, "steps": [
+            "@push", {"name": "训练", "run": 'echo START; sleep .6; echo "$RCT_INPUT_EPOCHS" > model; echo DONE >&2'},
+            {"run": "echo cleanup", "when": "always"},
+            {"uses": "@pull", "paths": ["model"]},
+        ]}})
+        key = self.launch_job("--set", "epochs=12")
+        status = json.loads(self.cli("jobs", key, "--json").stdout)["job"]
+        self.assertEqual(status["status"], "running")
+        self.assertEqual(status["id"], key)
+        self.assertFalse((self.out / "model").exists())
+        output = self.cli("jobs", key, "--follow").stdout
+        for text in ("START", "DONE", "cleanup"):
+            self.assertEqual(output.count(text), 1)
+        result = json.loads(self.cli("jobs", "--json").stdout)
+        self.assertIn("cores", result["resources"])
+        self.assertEqual(result["jobs"][0]["status"], "succeeded")
+        self.assertEqual(result["jobs"][0]["code"], 0)
+        self.assertEqual(self.cli("jobs", key, "--tail", "1").stdout, "cleanup\n")
+        self.assertEqual(self.cli("jobs", key, "--tail", "0").stdout, "")
+        self.cli("jobs", key, "--pull")
+        self.assertEqual((self.out / "model").read_text(), "12\n")
+        self.assertEqual((self.remote / ".rct/jobs" / key / "output.log").stat().st_mode & 0o077, 0)
+
+    def test_background_stop_is_cooperative_and_scoped(self):
+        self.init()
+        self.configure(task={"train": ["@push", "echo started; (sleep 2; touch BAD) & wait"]})
+        key = self.launch_job()
+        try:
+            self.cli("jobs", key, "--stop")
+            result = json.loads(self.cli("jobs", key, "--json").stdout)["job"]
+            self.assertEqual((result["status"], result["code"]), ("stopped", 130))
+            self.cli("jobs", key, "--stop")
+            self.cli("jobs", "deadbeefabcd", "--stop", code=2)
+            self.cli("jobs", "../other", "--stop", code=2)
+            time.sleep(1.5)
+            self.assertFalse((self.remote / "BAD").exists())
+        finally:
+            self.cli("jobs", key, "--stop")
+
+    def test_background_failure_keeps_first_exit_and_does_not_run_later_commands(self):
+        self.init()
+        self.configure(task={"train": ["@push", {"run": "exit 17"}, {"run": "echo BAD"},
+                                       {"when": "failure", "run": "echo handler; exit 6"},
+                                       {"when": "always", "run": "echo cleanup"}]})
+        key = self.launch_job()
+        output = self.cli("jobs", key, "-f", code=17)
+        self.assertIn("handler", output.stdout)
+        self.assertIn("cleanup", output.stdout)
+        self.assertNotIn("BAD", output.stdout)
+        self.assertIn("退出码 17", output.stderr)
+
+    def test_background_follow_reconnects_at_byte_offset_without_resubmission(self):
+        self.init()
+        self.configure(task={"train": ["@push", "echo x >> submissions; echo '上半段'; sleep .9; echo '下半段'"]})
+        key = self.launch_job()
+        # 让第一条日志 SSH 通道在收到首个数据块后丢失。只干扰本测试独立的本地替身。
+        ssh = self.home.parent / "ssh"
+        shim = LOCAL_SSH.replace('os.execl("/bin/sh"', '''
+if not os.path.exists("dropped"):
+    import subprocess
+    open("dropped", "x").close()
+    child = subprocess.Popen(["/bin/sh", "-c", " ".join(cmd)], stdout=subprocess.PIPE)
+    for line in child.stdout:
+        os.write(1, line)
+        if json.loads(line)["event"] == "data":
+            child.terminate()
+            child.wait()
+            sys.exit(255)
+os.execl("/bin/sh"''')
+        ssh.write_text(shim)
+        result = self.cli("jobs", key, "--follow", "--retries", "2")
+        self.assertIn("日志连接中断", result.stderr)
+        self.assertEqual(result.stdout.count("上半段"), 1)
+        self.assertEqual(result.stdout.count("下半段"), 1)
+        self.assertEqual((self.remote / "submissions").read_text(), "x\n")
+
+    def test_background_rejects_mid_task_transfers_before_upload(self):
+        self.init()
+        for steps in (["@push"], ["echo first", "@pull", "echo last"], ["echo first", "@push", "echo last"]):
+            self.configure(task={"train": steps})
+            self.cli("task", "train", "--detach", code=2)
+            self.cli("task", "train", "--detach", "--plan", code=2)
+        self.assertFalse(self.log.exists())
+
+
     def test_setup(self):
         self.assertIn("push", self.cli().stdout)
         self.assertIn("rct init", self.cli("push", code=2).stderr)
@@ -83,6 +187,61 @@ class RctTest(unittest.TestCase):
         self.assertNotIn("password", config)
         self.cli("init", code=2)
         self.assertFalse(self.log.exists())
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("c++"), "需要 CMake 和 C++")
+    def test_index_real_generated_header_and_local_syntax_check(self):
+        self.remote = self.home / "work" / "index 路径"
+        self.cli("init", "--host", HOST, "--remote-dir", str(self.remote))
+        (self.local / "CMakeLists.txt").write_text(
+            'cmake_minimum_required(VERSION 3.16)\nproject(demo LANGUAGES CXX)\n'
+            'configure_file(value.h.in "generated dir/value.h" COPYONLY)\n'
+            'add_executable(demo main.cpp)\n'
+            'target_include_directories(demo PRIVATE "${CMAKE_BINARY_DIR}/generated dir")\n'
+            'target_compile_definitions(demo PRIVATE REQUIRED_FLAG=1)\n')
+        (self.local / "value.h.in").write_text("#define MAGIC 42\n")
+        (self.local / "main.cpp").write_text('#include "value.h"\nstatic_assert(MAGIC == 42 && REQUIRED_FLAG);\nint main() {}\n')
+        self.cli("index", "--configure", "--stats")
+        cache = self.local / ".rct/index"
+        header = cache / "headers/build/generated dir/value.h"
+        self.assertTrue(header.is_file())
+        self.assertFalse((cache / "headers/build/CMakeCache.txt").exists())
+        entry, = json.loads((cache / "compile_commands.json").read_text())
+        self.assertNotIn(str(self.home), entry["command"])
+        self.assertEqual(entry["file"], str(self.local / "main.cpp"))
+        import shlex
+        subprocess.run([*shlex.split(entry["command"]), "-fsyntax-only"], check=True, cwd=entry["directory"])
+        previous = (cache / "compile_commands.json").read_bytes()
+        (self.remote / "build/compile_commands.json").write_text("null")
+        self.cli("index", code=2)
+        self.assertEqual(previous, (cache / "compile_commands.json").read_bytes())
+        self.assertTrue(header.is_file())
+
+    def test_index_custom_database_no_unsafe_flags_or_overwrite(self):
+        self.init()
+        self.configure(index={"database": "cc.json", "headers": []}, dev=["@push", "@index"])
+        self.remote.mkdir(parents=True)
+        self.cli("index", code=42)
+        self.cli("index", "--configure", code=2)
+        row = dict(directory=str(self.remote / "build"), file="../a file.cc",
+                   arguments=["/remote/bin/compiler", "-I../include", "-isystem", "/usr/include",
+                              "-DVALUE=hello world", "-std=c++17", "-fplugin=demo", "@private", "-o", "demo"])
+        (self.remote / "cc.json").write_text(json.dumps([row, dict(row, file="/outside/project.cc")]))
+        self.cli("dev")
+        index = self.local / ".rct/index/compile_commands.json"
+        mapped, = json.loads(index.read_text())
+        self.assertIn(str(self.local / "include"), mapped["command"])
+        self.assertIn("VALUE=hello world", mapped["command"])
+        self.assertIn("-std=c++17", mapped["command"])
+        self.assertNotIn("-fplugin", mapped["command"])
+        self.assertNotIn("@private", mapped["command"])
+        self.assertNotIn("/remote/bin", mapped["command"])
+        (index.parent / ".generated").unlink()
+        self.cli("index", code=2)
+        self.assertTrue(index.exists())
+        for headers in (["../secret"], [".ssh"], ["/usr/include"], "array"):
+            self.configure(index={"headers": headers})
+            self.cli("dev", "--plan", code=2)
+
 
     def test_invalid_config_and_paths_never_start_ssh(self):
         for path in ("/", ".", "~", "~/", "~//", "~/.", "../secret", "sub/.."):
@@ -123,6 +282,97 @@ class RctTest(unittest.TestCase):
         self.configure(task={}, build="true", watch="@dev", dev="@watch")
         self.assertIn("循环引用", self.cli("dev", code=2).stderr)
         self.assertFalse(self.log.exists())
+
+    def test_workflow_input_matrix_scopes_conditions_and_selective_download(self):
+        self.init()
+        self.configure(task={
+            "report": {"inputs": {"channel": {"choices": ["debug", "release"]}},
+                       "steps": ['printf "%s\\n" "$RCT_INPUT_CHANNEL" >> summary']},
+            "sweep": {
+                "description": "仿真",
+                "inputs": {"seed": {"description": "种子"}, "mode": {"default": "fast", "choices": ["fast", "full"]}},
+                "env": {"TEAM": "dev team"},
+                "steps": [
+                    "@push", "mkdir -p results",
+                    {"uses": "@task:report", "with": {"channel": "release"}},
+                    {"name": "仿真", "matrix": {"model": ["a b", "c"], "depth": [1, 2]},
+                     "env": {"SIZE": 42}, "args": True, "cwd": "results",
+                     "run": 'printf "%s\\n" "$TEAM|$SIZE|$RCT_INPUT_SEED|$RCT_MATRIX_MODEL|$RCT_MATRIX_DEPTH" >> ../summary && printf "%s\\n" >> ../summary'},
+                    {"if": {"mode": "full"}, "run": "touch BAD"},
+                    {"uses": "@pull", "paths": ["summary"]},
+                ],
+            },
+        })
+        plan = json.loads(self.cli("task", "sweep", "--plan", "--json").stdout)
+        self.assertEqual(set(plan["inputs"]), {"seed", "mode"})
+        self.assertEqual([s["kind"] for s in plan["steps"]], ["push"] + ["task"] * 7 + ["pull"])
+        self.assertFalse(plan["steps"][-2]["enabled"])
+        self.assertIn("depth=2", plan["steps"][4]["name"])
+        for flags in ([], ["--set", "seed=1", "--set", "mode=???"],
+                      ["--set", "seed=1", "--set", "xxx=2"], ["--set", "seed=1", "--set", "seed=1"]):
+            self.cli("task", "sweep", *flags, code=2)
+        self.assertFalse(self.log.exists())
+        payload = "a b' $(touch BAD) ;=test"
+        self.cli("task", "sweep", "--set", f"seed={payload}", "--", "with space", "$(touch BAD)")
+        summary = (self.out / "summary").read_text().splitlines()
+        expected = ["release"]
+        for model in ("a b", "c"):
+            for depth in (1, 2):
+                expected.extend([f"dev team|42|{payload}|{model}|{depth}", "with space", "$(touch BAD)"])
+        self.assertEqual(summary, expected)
+        self.assertFalse(list(self.remote.rglob("BAD")))
+
+    def test_workflow_retry_timeout_failure_and_cleanup(self):
+        self.init()
+        self.configure(dev=[
+            "@push", {"name": "连接", "run": "echo x >> attempts; test $(wc -l < attempts) -gt 1",
+                       "retry": 2, "retry_delay": 0},
+            {"run": "exit 7", "allow_failure": True},
+            {"name": "超时", "run": "sleep 6; touch BAD", "timeout": 1},
+            {"run": "touch BAD"}, {"when": "failure", "run": "echo failure >> status; exit 50"},
+            {"when": "always", "run": "echo cleanup >> status"},
+            {"uses": "@pull", "paths": ["status"], "when": "always"},
+        ])
+        result = self.cli("dev", "--stats", code=124)
+        self.assertIn("[允许失败]", result.stderr)
+        self.assertIn("[重试]", result.stderr)
+        self.assertEqual((self.remote / "attempts").read_text(), "x\nx\n")
+        self.assertEqual((self.out / "status").read_text(), "failure\ncleanup\n")
+        self.assertFalse((self.remote / "BAD").exists())
+        self.configure(dev=[{"run": "exit 255"}, {"when": "always", "run": "touch BAD"}])
+        self.cli("dev", code=255)
+        self.assertFalse((self.remote / "BAD").exists())
+
+    def test_workflow_rejects_invalid_options_and_cycles_offline(self):
+        self.init()
+        for step in ({"uses": "@task:x"}, {"uses": "build"}, {"uses": "@push", "run": "bad"},
+                     {"run": "x", "timeout": 0}, {"run": "x", "retry": True},
+                     {"run": "x", "matrix": {"val": list(range(257))}}, {"run": "x", "cwd": "../bad"},
+                     {"run": "x", "env": {"x;echo": "oops"}}, {"run": "x", "on_fail": "1"},
+                     {"run": "x", "if": {"unknown": False}}, {"uses": "@pull", "paths": ["../secret"]},
+                     {"uses": "@run", "with": {"ABSENT": "oops"}}):
+            with self.subTest(step=step):
+                self.configure(task={"x": [step]})
+                self.cli("dev", code=2)
+        self.assertFalse(self.log.exists())
+
+    def test_watch_change_filters_select_only_matching_branches(self):
+        self.init()
+        self.configure(watch=["@push", {"uses": "@build", "changes": ["src/*.cpp"]},
+                              {"changes": ["*.py"], "run": "echo PYTHON_ONLY"}],
+                       build="echo CPP_ONLY")
+        self.start_watch("--initial", "--no-tty")
+        self.wait_for_log("本轮成功")
+        (self.local / "train.py").write_text("print(1)")
+        self.wait_for_log("本轮成功", 2)
+        (self.local / "src").mkdir()
+        (self.local / "src/main.cpp").write_text("int i;")
+        self.wait_for_log("本轮成功", 3)
+        (self.local / "train.py").unlink()
+        self.wait_for_log("本轮成功", 4)
+        log = self.output.read_text()
+        self.assertEqual(log.count("PYTHON_ONLY"), 3, log)
+        self.assertEqual(log.count("CPP_ONLY"), 2, log)
 
     def test_task_preserves_shell_state_arguments_and_exit_code(self):
         self.init()
@@ -288,7 +538,8 @@ class RctTest(unittest.TestCase):
         self.assertEqual(connect[:-3], disconnect[:-3])
 
     def test_doctor_checks_without_building_or_creating_project(self):
-        self.assertIn("0.5.1", self.cli("--version").stdout)
+        version = json.loads((RCT.parent / "package.json").read_text())["version"]
+        self.assertEqual("rct " + version, self.cli("--version").stdout.strip())
         self.init("--build", "touch UNEXPECTED")
         report = self.cli("doctor").stdout
         for item in ("本地 rsync", "远程 rsync", "SSH 连接复用正常", "可创建", "环境检查通过"):
@@ -390,6 +641,18 @@ printf partial""", "--run", 'echo "$PWD/a file.cpp:30:1: runtime"')
                 return
             time.sleep(0.02)
         self.fail(f"未收到 {text!r} 第 {count} 次\n{self.output.read_text()}")
+
+    def test_watch_and_manual_commands_share_one_execution_slot_per_round(self):
+        self.init("--build", "mkdir .busy || exit 81; echo LOCK_HELD; sleep 0.7; rmdir .busy",
+                  "--run", "echo MANUAL_DONE")
+        self.start_watch("--initial", "--rsync-only")
+        self.wait_for_log("LOCK_HELD")
+        self.assertIn("build", self.cli("dev", "--plan").stdout)
+        manual = self.cli("dev")
+        self.assertIn("[排队]", manual.stderr)
+        self.assertIn("MANUAL_DONE", manual.stdout)
+        self.wait_for_log("等待文件变化")
+        self.assertNotIn("[排队]", self.cli("run").stderr)
 
     def test_watch_runs_custom_workflow_on_the_fast_path(self):
         self.init()

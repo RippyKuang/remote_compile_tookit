@@ -53,6 +53,19 @@ class DebugPlanTest(unittest.TestCase):
             with self.subTest(file=file), self.assertRaises(ValueError):
                 BRIDGE["python_plan"]({}, file)
 
+    def test_named_targets_inherit_defaults_and_accept_only_launch_overrides(self):
+        self.config["debug"] = {
+            "python": {"interpreter": ".venv/bin/python", "args": ["a"]},
+            "targets": {"训练": {"language": "python", "program": "train.py", "args": ["b"]}}}
+        target = BRIDGE["target_options"](self.config, "python", "训练", {"args": ["c"]})
+        self.assertEqual(target["interpreter"], ".venv/bin/python")
+        self.assertEqual(target["program"], "train.py")
+        self.assertEqual(target["args"], ["c"])
+        for lang, name, override in (("cpp", "训练", {}), ("python", "undefined", {}),
+                                     ("python", "训练", {"interpreter": "other"})):
+            with self.assertRaises(ValueError):
+                BRIDGE["target_options"](self.config, lang, name, override)
+
 
 if __name__ == "__main__":
     unittest.main()

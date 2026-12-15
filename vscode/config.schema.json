@@ -6,6 +6,26 @@
   "required": ["host", "remote_dir", "build", "run", "artifacts", "exclude", "compress"],
   "properties": {
     "$schema": { "type": "string" },
+    "testing": {
+      "type": "object", "additionalProperties": false,
+      "description": "仅用于 VS Code 测试视图。点击刷新或发现远程测试时连接服务器。",
+      "properties": {
+        "framework": { "type": "string", "enum": ["auto", "pytest", "ctest"], "default": "auto" },
+        "directory": { "type": "string", "minLength": 1, "description": "相对于远程项目根目录，CTest 默认 build，pytest 默认当前目录。" },
+        "interpreter": { "type": "string", "minLength": 1, "description": "运行 pytest 的远程 Python。默认继承 debug.python.interpreter。" },
+        "prepare": { "description": "发现、运行或调试前的工作流。false 表示跳过。",
+          "oneOf": [{ "const": false }, { "$ref": "#/definitions/workflow" }] }
+      }
+    },
+    "index": {
+      "type": "object", "additionalProperties": false,
+      "description": "同步 C/C++ 编译数据库和项目内自动生成的头文件。",
+      "properties": {
+        "database": { "type": "string", "minLength": 1, "default": "build/compile_commands.json" },
+        "headers": { "type": "array", "items": { "type": "string", "minLength": 1 },
+          "description": "项目内的头文件目录。默认扫描数据库所在的构建子目录，空数组可关闭。" }
+      }
+    },
     "host": {
       "type": "string",
       "pattern": "^(?:[\\w.][\\w.-]*@)?\\w[\\w.-]*$",
@@ -19,6 +39,26 @@
       "type": "object", "additionalProperties": false,
       "description": "VS Code 远程调试选项。只需填写与默认推断不同的项目。",
       "properties": {
+        "targets": {
+          "type": "object", "description": "在侧边栏「调试」中添加、编辑或运行的程序。未指定的选项继承对应语言配置。",
+          "propertyNames": { "pattern": "^(?=.*\\S)[^\\r\\n\\u0000]+$" },
+          "additionalProperties": {
+            "type": "object", "additionalProperties": false, "required": ["language"],
+            "properties": {
+              "language": { "type": "string", "enum": ["python", "cpp"] },
+              "program": { "type": "string", "minLength": 1 },
+              "build": { "$ref": "#/definitions/workflow" },
+              "gdb": { "type": "string" },
+              "interpreter": { "type": "string" },
+              "args": { "$ref": "#/definitions/args" },
+              "cwd": { "type": "string" },
+              "stopAtEntry": { "type": "boolean" }
+            },
+            "if": { "properties": { "language": { "const": "python" } } },
+            "then": { "properties": { "gdb": false, "build": false } },
+            "else": { "properties": { "interpreter": false } }
+          }
+        },
         "cpp": {
           "type": "object", "additionalProperties": false,
           "properties": {
@@ -64,11 +104,7 @@
       "type": "object", "default": {},
       "description": "命名任务。执行 rct task 名称，或用 @task:名称 内联到其他工作流。",
       "propertyNames": { "pattern": "^[\\p{L}\\p{N}_][\\p{L}\\p{N}_.-]*$" },
-      "additionalProperties": { "$ref": "#/definitions/workflow" },
-      "defaultSnippets": [
-        { "label": "训练任务", "body": { "train": ["@push", "python3 -u train.py"] } },
-        { "label": "编译并测试", "body": { "check": ["@push", "@build", "@test"] } }
-      ]
+      "additionalProperties": { "$ref": "#/definitions/workflow" }
     },
     "dev": {
       "description": "执行一次开发工作流。可在 @build 后插入 @test 或 @pull。",
@@ -95,16 +131,111 @@
   },
   "definitions": {
     "args": { "type": "array", "items": { "type": "string" }, "description": "程序参数，每个参数单独一项。" },
-    "step": {
+    "scalar": { "type": ["string", "number", "boolean"] },
+    "values": {
+      "type": "object", "propertyNames": { "pattern": "^[A-Za-z_]\\w*$" },
+      "additionalProperties": { "$ref": "#/definitions/scalar" }
+    },
+    "choices": {
+      "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/scalar" }
+    },
+    "inputs": {
+      "type": "object", "description": "声明可由 --set 名称=值 传入的参数。远端通过 RCT_INPUT_ 加全大写名称读取。",
+      "propertyNames": { "pattern": "^[A-Za-z_]\\w*$" },
+      "additionalProperties": {
+        "oneOf": [
+          { "$ref": "#/definitions/scalar" },
+          {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+              "description": { "type": "string", "minLength": 1 },
+              "default": { "$ref": "#/definitions/scalar" },
+              "choices": { "$ref": "#/definitions/choices" }
+            }
+          }
+        ]
+      }
+    },
+    "when": {
+      "type": "string", "enum": ["success", "failure", "always"], "default": "success",
+      "description": "仅前序成功、仅前序失败或始终执行。用户中断和连接状态未知时停止整个流程。"
+    },
+    "changes": {
+      "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 },
+      "description": "监听时有文件匹配任一模式才执行。手动执行和初始轮默认匹配。"
+    },
+    "command": {
       "type": "string", "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000]+$",
       "description": "远端 Shell 命令或独立的 @ 引用。同阶段的命令共享工作目录和环境变量。",
-      "examples": ["@push", "@build", "@run", "@test", "@pull", "@dev", "@watch"],
+      "examples": ["@push", "@build", "@run", "@test", "@pull", "@index", "@dev", "@watch"],
       "defaultSnippets": [{ "label": "引用命名任务", "body": "@task:${1:name}" }]
+    },
+    "runStep": {
+      "type": "object", "additionalProperties": false, "required": ["run"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "description": "在进度和统计中显示的名称。" },
+        "run": { "type": "string", "minLength": 1, "description": "在独立的远端 Shell 执行命令。" },
+        "env": { "$ref": "#/definitions/values" },
+        "cwd": { "type": "string", "minLength": 1, "description": "相对于远程项目根目录的子目录。" },
+        "if": { "description": "所有指定的输入值都匹配时才执行。", "allOf": [{ "$ref": "#/definitions/values" }] },
+        "when": { "$ref": "#/definitions/when" },
+        "changes": { "$ref": "#/definitions/changes" },
+        "allow_failure": { "type": "boolean", "default": false, "description": "记录失败并允许后续步骤继续。" },
+        "timeout": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "每次尝试的最长秒数，远端需有 timeout。" },
+        "retry": { "type": "integer", "minimum": 0, "maximum": 10, "description": "远端命令失败后额外尝试的次数。" },
+        "retry_delay": { "type": "integer", "minimum": 0, "maximum": 300, "default": 1, "description": "重试间隔秒数。" },
+        "args": { "type": "boolean", "description": "将 -- 后的命令行参数追加到这一步。" },
+        "matrix": {
+          "type": "object", "minProperties": 1, "propertyNames": { "pattern": "^[A-Za-z_]\\w*$" },
+          "additionalProperties": { "$ref": "#/definitions/choices" },
+          "description": "逐个运行各参数的全部组合，通过 RCT_MATRIX_ 加全大写名称读取。最多 256 组。"
+        }
+      }
+    },
+    "referenceStep": {
+      "type": "object", "additionalProperties": false, "required": ["uses"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "uses": { "type": "string", "pattern": "^@(push|pull|index|build|run|test|dev|watch|task:.+)$", "description": "引用 @task:名称 或内置工作流。" },
+        "with": { "description": "固定此引用的输入值。", "allOf": [{ "$ref": "#/definitions/values" }] },
+        "env": { "$ref": "#/definitions/values" },
+        "if": { "$ref": "#/definitions/values" },
+        "changes": { "$ref": "#/definitions/changes" },
+        "when": { "$ref": "#/definitions/when" },
+        "allow_failure": { "type": "boolean", "default": false },
+        "paths": { "description": "仅 @pull 可指定要下载的产物路径。", "allOf": [{ "$ref": "#/properties/artifacts" }] }
+      },
+      "allOf": [
+        { "if": { "properties": { "uses": { "enum": ["@push", "@pull", "@index"] } } },
+          "then": { "properties": { "with": false, "env": false } },
+          "else": { "properties": { "when": false, "allow_failure": false } } },
+        { "if": { "properties": { "uses": { "not": { "const": "@pull" } } } },
+          "then": { "properties": { "paths": false } } }
+      ]
+    },
+    "steps": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "oneOf": [{ "$ref": "#/definitions/command" }, { "$ref": "#/definitions/runStep" }, { "$ref": "#/definitions/referenceStep" }],
+        "defaultSnippets": [
+          { "label": "有超时的独立步骤", "body": { "name": "测试", "run": "python3 -m pytest", "timeout": 120 } },
+          { "label": "失败时回传日志", "body": { "uses": "@pull", "paths": ["logs"], "when": "failure" } }
+        ]
+      }
     },
     "workflow": {
       "oneOf": [
-        { "$ref": "#/definitions/step" },
-        { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/step" } }
+        { "$ref": "#/definitions/command" },
+        { "$ref": "#/definitions/steps" },
+        {
+          "type": "object", "additionalProperties": false, "required": ["steps"],
+          "properties": {
+            "description": { "type": "string", "minLength": 1 },
+            "inputs": { "$ref": "#/definitions/inputs" },
+            "env": { "$ref": "#/definitions/values" },
+            "steps": { "$ref": "#/definitions/steps" }
+          }
+        }
       ]
     }
   }

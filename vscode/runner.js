@@ -86,21 +86,28 @@ function parseIssue(root, line) {
 
 function update(job, event) {
     switch (event.kind) {
+        case 'queued':
+            job.waiting = false;
+            job.queued = true;
+            break;
         case 'begin':
             job.stages = event.stages.map(name => ({ name, status: 'pending' }));
             job.index = -1;
             job.round++;
             job.issues = [];
             job.error = undefined;
-            job.cancelled = job.waiting = false;
+            job.cancelled = job.waiting = job.queued = false;
             break;
         case 'phase':
             job.index++;
-            job.stages[job.index] = { name: event.name, status: 'running' };
+            job.stages[job.index] = { name: event.name, category: event.category, status: 'running' };
+            break;
+        case 'skip':
+            job.stages[++job.index] = { name: event.name, status: 'skipped', detail: event.detail };
             break;
         case 'finish':
             Object.assign(job.stages[job.index], {
-                status: job.cancelled ? 'cancelled' : event.failed ? 'failed' : 'ok',
+                status: job.cancelled ? 'cancelled' : event.ignored ? 'warning' : event.failed ? 'failed' : 'ok',
                 ms: event.ms, detail: event.detail
             });
             break;
@@ -114,6 +121,21 @@ function update(job, event) {
         case 'waiting': job.waiting = true; break;
         case 'error': job.error = event.message; break;
         case 'target': job.target = event; break;
+        case 'prepared': job.prepared = event; break;
+        case 'indexed': job.indexed = true; break;
+        case 'missingIndex': job.missingIndex = true; break;
+        case 'submitted': job.submitted = event.job; break;
+        case 'jobs': job.remoteList = event; break;
+        case 'remoteJob':
+            job.remoteJob = event.job;
+            if (job.follow) {
+                const info = event.job;
+                job.index = 0;
+                job.stages = [{ name: info.name + ' · ' + info.number + '/' + info.total + ' ' + info.phase,
+                    status: info.status === 'running' ? 'running' : info.status === 'succeeded' ? 'ok' : 'failed',
+                    detail: info.elapsed + ' 秒' }];
+            }
+            break;
         default: return false;
     }
     return true;
@@ -127,6 +149,7 @@ class Runner {
         this.changed = changed;
         this.jobs = new Set();
         this.last = new Map();
+        this.lastRunnable = new Map();
     }
 
     watch(root) {
@@ -134,19 +157,34 @@ class Runner {
     }
 
     current(root) {
-        return [...this.jobs].reverse().find(j => j.root === root && !j.waiting)
+        const active = [...this.jobs].reverse().filter(j => j.root === root && !j.waiting && !j.passive);
+        return active.find(j => !j.follow) || active[0]
             || this.last.get(root) || this.watch(root);
     }
 
-    start(root, python, argv, title) {
-        const watch = argv[0] === 'watch' && !isPreview({ args: argv });
+    start(root, python, argv, title, revision = 0, io = {}) {
+        const flags = argv.slice(0, argv.includes('--') ? argv.indexOf('--') : argv.length);
+        const follow = argv[0] === 'jobs' && (flags.includes('--follow') || flags.includes('-f')) ? argv[1] : undefined;
+        const detached = argv[0] === 'task' && flags.includes('--detach');
+        const passive = isPreview({ args: argv }) || ['logs', 'doctor', 'connect', 'disconnect'].includes(argv[0])
+            || (argv[0] === 'jobs' && !follow)
+            || (argv[0] === 'task' && (!argv[1] || flags.includes('--list')));
+        const watch = argv[0] === 'watch' && !passive;
         if (watch && this.watch(root)) throw new Error('此项目已在监听。');
-        const job = { root, title, argv, watch, stages: [], issues: [], index: -1, round: 0, active: true };
-        this.last.set(root, job);
+        const retryable = !passive && !watch && !detached && !follow &&
+            !['init', 'discover-tests', 'run-tests'].includes(argv[0]) && !flags.includes('--delete');
+        const key = JSON.stringify([python, argv, revision]);
+        if (retryable || detached || follow) {
+            const same = [...this.jobs].find(j => j.root === root && !j.stopped && j.key === key);
+            if (same) return same;
+        }
+        const job = { root, title, argv, watch, passive, retryable, key, follow, stages: [], issues: [], index: -1, round: 0, active: true };
+        if (!passive) this.last.set(root, job);
+        if (retryable) this.lastRunnable.set(root, job);
         this.jobs.add(job);
         this.output('\n▶ ' + path.basename(root) + '  ·  ' + title + '\n');
         this.changed(job, 'start');
-        job.done = this.execute(job, python).catch(error => {
+        job.done = this.execute(job, python, io).catch(error => {
             job.error = error.message;
             this.output(error.message + '\n');
             return 1;
@@ -159,30 +197,33 @@ class Runner {
             for (const stage of job.stages) {
                 if (stage.status === 'running') stage.status = job.stopped ? 'cancelled' : code ? 'failed' : 'ok';
             }
-            this.last.set(root, job);
-            this.output('■ ' + title + (job.stopped ? ' 已停止' : code ? ' 失败 · ' + code : ' 完成') + '\n');
+            job.queued = false;
+            const stopped = follow ? ' 已停止跟踪，未终止远程任务' : ' 已停止';
+            this.output('■ ' + title + (job.stopped ? stopped : code ? ' 失败 · ' + code : ' 完成') + '\n');
             this.changed(job, 'exit');
             return job.code;
         });
         return job;
     }
 
-    async execute(job, python) {
+    async execute(job, python, io) {
         const env = { ...process.env };
         const beforeArgs = job.argv.includes('--') ? job.argv.slice(0, job.argv.indexOf('--')) : job.argv;
         if (!['init', 'logs'].includes(job.argv[0]) && !beforeArgs.includes('--plan')) {
             env.SSH_ASKPASS = path.join(this.directory, 'askpass.py');
             env.SSH_ASKPASS_REQUIRE = 'force';
             env.RCT_ASKPASS_SOCKET = await this.askpass.open();
+            env.RCT_ASKPASS_ROOT = job.root;
             env.DISPLAY ||= ':0';
         }
         if (job.stopped) return 130;
-        const stdin = job.watch && beforeArgs.includes('--no-tty') ? 'ignore' : 'pipe';
+        const stdin = job.follow || (job.watch && beforeArgs.includes('--no-tty')) ? 'ignore' : 'pipe';
         const child = spawn(python, ['-I', '-u', path.join(this.directory, 'bridge.py'), ...job.argv], {
             cwd: job.root, detached: true, env, stdio: [stdin, 'pipe', 'pipe', 'pipe']
         });
         job.process = child;
         child.stdin?.on('error', () => {});
+        if (io.input !== undefined) child.stdin.end(JSON.stringify(io.input));
         const lines = lineOutput(this.output);
         for (const stream of [child.stdout, child.stderr]) {
             stream.setEncoding('utf8');
@@ -193,8 +234,9 @@ class Runner {
             let event;
             try { event = JSON.parse(line); }
             catch { return; } // 强制停止进程时可能只收到最后一条消息的一部分。
+            if (event.kind === 'testCase') io.testCase?.(event);
             if (update(job, event)) {
-                if (event.kind === 'begin') this.last.set(job.root, job);
+                if (event.kind === 'begin' && !job.passive) this.last.set(job.root, job);
                 this.changed(job, event.kind);
             }
         });
